@@ -47,5 +47,6 @@ If you use the **`x86_64-pc-windows-gnu`** toolchain instead, `dlltool` needs a 
 - **Stage 1:** window + clear color ✅
 - **Stage 2:** voxel world model ✅
 - **Stage 3:** render one chunk ✅
+- **Stage 4:** streaming procedural world ✅
 
 

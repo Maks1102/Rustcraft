@@ -10,9 +10,13 @@
 pub mod block;
 pub mod chunk;
 pub mod coords;
+pub mod map;
 pub mod registry;
+pub mod stream;
 
 pub use block::{AIR, Block, BlockId};
 pub use chunk::Chunk;
 pub use coords::{BlockPos, CHUNK_SIZE, CHUNK_VOLUME, ChunkPos, LocalPos};
+pub use map::World;
 pub use registry::BlockRegistry;
+pub use stream::ChunkManager;

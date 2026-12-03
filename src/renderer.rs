@@ -10,8 +10,11 @@ use wgpu::util::DeviceExt;
 use winit::event_loop::ActiveEventLoop;
 use winit::window::Window;
 
+use std::collections::HashMap;
+
 use rustcraft::camera::Camera;
 use rustcraft::mesh::{Mesh, Vertex};
+use rustcraft::world::ChunkPos;
 
 /// Minecraft-ish clear sky.
 const CLEAR_COLOR: wgpu::Color = wgpu::Color {
@@ -36,7 +39,8 @@ pub struct Renderer {
     camera_bind_group: wgpu::BindGroup,
     camera: Camera,
     depth_view: wgpu::TextureView,
-    mesh: Option<GpuMesh>,
+    /// Per-chunk GPU meshes, keyed by world chunk position.
+    render_chunks: HashMap<ChunkPos, GpuMesh>,
 }
 
 /// Mesh resident on the GPU.
@@ -119,7 +123,7 @@ impl Renderer {
             camera_bind_group,
             camera,
             depth_view,
-            mesh: None,
+            render_chunks: HashMap::new(),
         })
     }
 
@@ -127,8 +131,25 @@ impl Renderer {
         &self.window
     }
 
-    /// Upload (or replace) the mesh to draw. Chunk-local coordinates for stage 3.
-    pub fn set_mesh(&mut self, mesh: &Mesh) {
+    pub fn camera(&self) -> &Camera {
+        &self.camera
+    }
+
+    pub fn camera_mut(&mut self) -> &mut Camera {
+        &mut self.camera
+    }
+
+    /// Upload (or replace) one chunk's GPU mesh. Mesh vertices are world-space.
+    pub fn upload_chunk(&mut self, chunk_pos: ChunkPos, mesh: &Mesh) {
+        self.render_chunks.insert(chunk_pos, self.upload(mesh));
+    }
+
+    /// Keep only chunk meshes for which `keep` returns true.
+    pub fn retain_chunks<F: Fn(&ChunkPos) -> bool>(&mut self, keep: F) {
+        self.render_chunks.retain(|pos, _| keep(pos));
+    }
+
+    fn upload(&self, mesh: &Mesh) -> GpuMesh {
         let vertex_buffer = self
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -143,11 +164,11 @@ impl Renderer {
                 contents: bytemuck::cast_slice(&mesh.indices),
                 usage: wgpu::BufferUsages::INDEX,
             });
-        self.mesh = Some(GpuMesh {
+        GpuMesh {
             vertex_buffer,
             index_buffer,
             num_indices: mesh.indices.len() as u32,
-        });
+        }
     }
 
     /// Reconfigure the swapchain for a new window size. Zero sizes are ignored.
@@ -235,7 +256,10 @@ impl Renderer {
             pass.set_pipeline(&self.voxel_pipeline);
             pass.set_bind_group(0, &self.camera_bind_group, &[]);
 
-            if let Some(mesh) = &self.mesh {
+            for mesh in self.render_chunks.values() {
+                if mesh.num_indices == 0 {
+                    continue;
+                }
                 pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
                 pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..mesh.num_indices, 0, 0..1);

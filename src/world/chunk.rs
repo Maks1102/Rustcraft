@@ -7,7 +7,7 @@ use super::coords::{CHUNK_SIZE, CHUNK_VOLUME, LocalPos};
 /// [`crate::world::ChunkPos`]) is owned by the world, not the chunk.
 ///
 /// Indexing is [`LocalPos::index`]: `x + y*16 + z*16*16`.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Chunk {
     blocks: Box<[BlockId; CHUNK_VOLUME]>,
 }

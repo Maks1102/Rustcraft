@@ -5,7 +5,9 @@
 //! inside a solid mass produce nothing. Later stages upgrade to greedy meshing and smooth
 //! lighting; the output shape stays `vertices + indices`.
 
-use crate::world::{AIR, BlockRegistry, CHUNK_SIZE, Chunk};
+use std::collections::HashMap;
+
+use crate::world::{AIR, BlockPos, BlockRegistry, CHUNK_SIZE, Chunk, ChunkPos};
 
 /// One mesh vertex. `#[repr(C)]` + `Pod` so it can go straight to the GPU.
 #[repr(C)]
@@ -175,6 +177,91 @@ pub fn mesh_chunk(chunk: &Chunk, registry: &BlockRegistry) -> Mesh {
                     let nz = z as i32 + face.normal_offset[2];
                     if occludes(registry, sample(chunk, nx, ny, nz)) {
                         continue; // hidden between two solids
+                    }
+
+                    let color = shaded(face.shade);
+                    let base = mesh.vertices.len() as u32;
+                    for c in &face.corners {
+                        mesh.vertices.push(Vertex {
+                            position: [fx + c[0], fy + c[1], fz + c[2]],
+                            color,
+                        });
+                    }
+                    mesh.indices.extend_from_slice(&[
+                        base,
+                        base + 1,
+                        base + 2,
+                        base,
+                        base + 2,
+                        base + 3,
+                    ]);
+                }
+            }
+        }
+    }
+
+    mesh
+}
+
+// ---------------------------------------------------------------------------
+// Cross-chunk meshing (Stage 4): world-space output, cull against neighbours
+// ---------------------------------------------------------------------------
+
+/// A chunk plus its loaded neighbours, snapshotted for off-thread meshing.
+#[derive(Clone, Debug)]
+pub struct ChunkSnapshot {
+    pub chunk_pos: ChunkPos,
+    pub chunk: Chunk,
+    /// Adjacent chunks keyed by `ChunkPos`. Missing = not loaded = treated as air.
+    pub neighbors: HashMap<ChunkPos, Chunk>,
+}
+
+/// Sample a world-space block from a snapshot (own chunk + loaded neighbours).
+fn sample_snapshot(snap: &ChunkSnapshot, world_pos: BlockPos) -> crate::world::BlockId {
+    let cp = world_pos.chunk_pos();
+    let chunk = if cp == snap.chunk_pos {
+        Some(&snap.chunk)
+    } else {
+        snap.neighbors.get(&cp)
+    };
+    match chunk {
+        Some(chunk) => {
+            let l = world_pos.local_pos();
+            chunk.get_block(l.x as usize, l.y as usize, l.z as usize)
+        }
+        None => AIR,
+    }
+}
+
+/// Build a face-culled mesh in **world space** (chunk origin applied), culling faces against
+/// neighbouring chunks too. Safe to run off the main thread on a [`ChunkSnapshot`].
+pub fn mesh_chunk_snapshot(snap: &ChunkSnapshot, registry: &BlockRegistry) -> Mesh {
+    let mut mesh = Mesh::default();
+    let s = CHUNK_SIZE;
+    let origin = snap.chunk_pos.origin_block();
+    let chunk = &snap.chunk;
+
+    for z in 0..s {
+        for y in 0..s {
+            for x in 0..s {
+                let id = chunk.get_block(x, y, z);
+                if !renderable(registry, id) {
+                    continue;
+                }
+                // world position of this block
+                let wx = origin.x + x as i32;
+                let wy = origin.y + y as i32;
+                let wz = origin.z + z as i32;
+                let (fx, fy, fz) = (wx as f32, wy as f32, wz as f32);
+
+                for face in &FACES {
+                    let neighbor_pos = BlockPos::new(
+                        wx + face.normal_offset[0],
+                        wy + face.normal_offset[1],
+                        wz + face.normal_offset[2],
+                    );
+                    if occludes(registry, sample_snapshot(snap, neighbor_pos)) {
+                        continue;
                     }
 
                     let color = shaded(face.shade);
