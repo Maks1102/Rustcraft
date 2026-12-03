@@ -45,7 +45,7 @@ pub struct ChunkManager {
     loaded: HashSet<ChunkPos>,
     meshes: HashMap<ChunkPos, Mesh>,
     pending_mesh: HashSet<ChunkPos>,
-    job_tx: Sender<MeshJob>,
+    job_tx: Option<Sender<MeshJob>>,
     done_rx: Receiver<MeshResult>,
     worker: Option<JoinHandle<()>>,
     last_viewer_chunk: Option<ChunkPos>,
@@ -75,7 +75,7 @@ impl ChunkManager {
             loaded: HashSet::new(),
             meshes: HashMap::new(),
             pending_mesh: HashSet::new(),
-            job_tx,
+            job_tx: Some(job_tx),
             done_rx,
             worker: Some(worker),
             last_viewer_chunk: None,
@@ -194,7 +194,11 @@ impl ChunkManager {
             return; // already queued
         }
         let snapshot = self.snapshot(pos);
-        if self.job_tx.send(MeshJob { snapshot }).is_err() {
+        let sent = match &self.job_tx {
+            Some(tx) => tx.send(MeshJob { snapshot }).is_ok(),
+            None => false,
+        };
+        if !sent {
             self.pending_mesh.remove(&pos); // worker gone
         }
     }
@@ -260,11 +264,10 @@ impl ChunkManager {
 
 impl Drop for ChunkManager {
     fn drop(&mut self) {
-        // Closing the job channel makes the worker exit its recv loop.
-        // (job_tx dropped when self drops; explicitly take the worker to join it.)
+        // Close the job channel; the worker's `recv()` returns `Err` and it exits. Then join it.
+        self.job_tx.take();
         if let Some(handle) = self.worker.take() {
-            // We can't move job_tx out of self safely here; just let it drop after join attempt.
-            let _ = handle;
+            let _ = handle.join();
         }
     }
 }
