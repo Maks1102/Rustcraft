@@ -44,6 +44,8 @@ If you use the **`x86_64-pc-windows-gnu`** toolchain instead, `dlltool` needs a 
 ## Status
 
 - **Stage 0:** project skeleton ✅
-- **Stage 1:** window + clear color ?
+- **Stage 1:** window + clear color ✅
+- **Stage 2:** voxel world model ✅
+- **Stage 3:** render one chunk ✅
 
 

@@ -39,7 +39,15 @@ impl ApplicationHandler for App {
         let window = Arc::new(window);
 
         match pollster::block_on(Renderer::new(event_loop, window)) {
-            Ok(renderer) => self.renderer = Some(renderer),
+            Ok(mut renderer) => {
+                // Stage 3 demo: render a solid stone chunk.
+                let registry = rustcraft::world::BlockRegistry::with_defaults();
+                let stone = registry.id_of("stone").expect("default registry has stone");
+                let chunk = rustcraft::world::Chunk::filled(stone);
+                let mesh = rustcraft::mesh::mesh_chunk(&chunk, &registry);
+                renderer.set_mesh(&mesh);
+                self.renderer = Some(renderer);
+            }
             Err(err) => {
                 eprintln!("failed to initialize renderer: {err}");
                 event_loop.exit();

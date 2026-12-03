@@ -48,7 +48,7 @@ assets/
       color every frame; handle resize; close cleanly. Goal: a reliable render loop.
 - [x] **Stage 2 — Voxel world model.** `Block` registry, `Chunk` (16×16×16), chunk coordinates,
       `get_block`/`set_block`, air handling. No rendering. Heavy unit tests. 
-- [ ] **Stage 3 — Render one chunk.** Camera (view/proj), WGSL shader, vertex/index buffers,
+- [x] **Stage 3 — Render one chunk.** Camera (view/proj), WGSL shader, vertex/index buffers,
       naive meshing with **face culling** (only emit faces between solid↔air). First visible blocks.
 - [ ] **Stage 4 — Streaming world.** Procedural terrain (noise heightmap), infinite chunks,
       load/unload around player, meshing off the main thread, chunk dirty-remeshing.
