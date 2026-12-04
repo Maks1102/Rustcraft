@@ -21,6 +21,8 @@ pub const EYE_HEIGHT: f32 = 1.62;
 pub const WALK_SPEED: f32 = 4.3;
 /// Sprint multiplier.
 pub const SPRINT_MULTIPLIER: f32 = 1.3;
+/// Sneak multiplier (slower + edge-safe).
+pub const SNEAK_MULTIPLIER: f32 = 0.3;
 /// Creative-fly speed, blocks/sec.
 pub const FLY_SPEED: f32 = 10.0;
 /// Gravity, blocks/sec².
@@ -149,7 +151,9 @@ impl Player {
     }
 
     /// Move `delta` on one axis with collision. `axis`: 0=X,1=Y,2=Z. Returns `true` if blocked.
-    fn move_axis(&mut self, axis: usize, delta: f32, is_solid: &IsSolid) -> bool {
+    /// `edge_safe` (sneaking on ground, horizontal axes): block a move that would leave no
+    /// ground beneath the player (can't step off a ledge).
+    fn move_axis(&mut self, axis: usize, delta: f32, is_solid: &IsSolid, edge_safe: bool) -> bool {
         if delta == 0.0 {
             return false;
         }
@@ -158,8 +162,30 @@ impl Player {
         if self.collides_at(new_pos, is_solid) {
             return true; // don't move; caller zeroes velocity + clamps
         }
+        if edge_safe && axis != 1 && !self.ground_below(new_pos, is_solid) {
+            return true; // sneaking: refuse to step off a ledge
+        }
         self.position = new_pos;
         false
+    }
+
+    /// Is the player's footprint at `p` **fully supported** — every cell under it has solid
+    /// ground directly below? (Used for sneaking edge-safety.)
+    fn ground_below(&self, p: Vec3, is_solid: &IsSolid) -> bool {
+        let half = self.width * 0.5;
+        let below_y = (p.y - EPSILON).floor() as i32; // cell player rests on top of
+        let x0 = (p.x - half).floor() as i32;
+        let x1 = ((p.x + half).ceil() as i32) - 1;
+        let z0 = (p.z - half).floor() as i32;
+        let z1 = ((p.z + half).ceil() as i32) - 1;
+        for bz in z0..=z1 {
+            for bx in x0..=x1 {
+                if !is_solid(BlockPos::new(bx, below_y, bz)) {
+                    return false; // an unsupported corner -> would step off
+                }
+            }
+        }
+        true
     }
 
     /// Frame-rate-independent update. `dt` seconds. `is_solid` queries world voxels.
@@ -182,7 +208,10 @@ impl Player {
         if input.left {
             move_dir -= self.right();
         }
-        let speed = if input.sprint {
+        // sneak slows + edge-safe; sprint speeds (sneak wins if both)
+        let speed = if input.sneak {
+            WALK_SPEED * SNEAK_MULTIPLIER
+        } else if input.sprint {
             WALK_SPEED * SPRINT_MULTIPLIER
         } else {
             WALK_SPEED
@@ -202,11 +231,14 @@ impl Player {
         let dx = self.velocity.x * dt;
         let dz = self.velocity.z * dt;
 
+        // sneaking on the ground: can't step off a ledge (must stay supported)
+        let sneaking_on_ground = !self.flying && input.sneak && self.on_ground;
+
         // --- axis-separated collision: X, then Z, then Y (slide along walls) ---
-        if self.move_axis(0, dx, is_solid) {
+        if self.move_axis(0, dx, is_solid, sneaking_on_ground) {
             self.velocity.x = 0.0;
         }
-        if self.move_axis(2, dz, is_solid) {
+        if self.move_axis(2, dz, is_solid, sneaking_on_ground) {
             self.velocity.z = 0.0;
         }
 
@@ -226,7 +258,7 @@ impl Player {
         };
 
         self.on_ground = false;
-        let blocked_y = self.move_axis(1, dy, is_solid);
+        let blocked_y = self.move_axis(1, dy, is_solid, false);
         if blocked_y {
             self.velocity.y = 0.0;
             if dy < 0.0 {
@@ -584,5 +616,91 @@ mod tests {
         let (min, max) = p.aabb(Vec3::ZERO);
         assert!((max.x - min.x - PLAYER_WIDTH).abs() < 1e-6);
         assert!((max.y - min.y - PLAYER_HEIGHT).abs() < 1e-6);
+    }
+
+    #[test]
+    fn sneak_is_slower_than_walk() {
+        let walk = {
+            let mut p = Player::new(Vec3::new(0.0, 100.0, 0.0));
+            p.update(
+                0.1,
+                &Input {
+                    forward: true,
+                    ..Default::default()
+                },
+                &air(),
+            );
+            -p.position.z
+        };
+        let sneak = {
+            let mut p = Player::new(Vec3::new(0.0, 100.0, 0.0));
+            p.update(
+                0.1,
+                &Input {
+                    forward: true,
+                    sneak: true,
+                    ..Default::default()
+                },
+                &air(),
+            );
+            -p.position.z
+        };
+        assert!(
+            sneak < walk,
+            "sneak {sneak} should be slower than walk {walk}"
+        );
+        assert!(sneak > 0.0, "sneak should still move");
+    }
+
+    #[test]
+    fn sneaking_cant_walk_off_a_ledge() {
+        // platform: solid only at y<0 in cells x in [0,1), z in [0,1)
+        let platform = |p: BlockPos| p.y < 0 && p.x == 0 && p.z == 0;
+        // settle on the single-block platform center
+        let mut p = Player::new(Vec3::new(0.5, 0.0, 0.5));
+        for _ in 0..30 {
+            p.update(1.0 / 60.0, &Input::default(), &platform);
+        }
+        assert!(p.on_ground, "should rest on platform");
+        let start_x = p.position.x;
+
+        // sneak + try to walk right off the edge; should stay on the block
+        let input = Input {
+            right: true,
+            sneak: true,
+            ..Default::default()
+        };
+        for _ in 0..120 {
+            p.update(1.0 / 60.0, &input, &platform);
+        }
+        assert!(p.on_ground, "sneaking should keep us on the block");
+        assert!(
+            p.position.x + PLAYER_WIDTH * 0.5 <= 1.0 + 1e-3,
+            "walked off ledge: {}",
+            p.position.x
+        );
+        assert!(p.position.x >= start_x - 1e-3);
+    }
+
+    #[test]
+    fn not_sneaking_can_walk_off_a_ledge() {
+        let platform = |p: BlockPos| p.y < 0 && p.x == 0 && p.z == 0;
+        let mut p = Player::new(Vec3::new(0.5, 0.0, 0.5));
+        for _ in 0..30 {
+            p.update(1.0 / 60.0, &Input::default(), &platform);
+        }
+        // walk right WITHOUT sneak -> falls off
+        let input = Input {
+            right: true,
+            ..Default::default()
+        };
+        for _ in 0..120 {
+            p.update(1.0 / 60.0, &input, &platform);
+        }
+        // without edge safety it should have left the block (and fallen)
+        assert!(
+            p.position.x + PLAYER_WIDTH * 0.5 > 1.0 - 1e-3 || !p.on_ground,
+            "should not be held on ledge"
+        );
     }
 }
