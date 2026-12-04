@@ -37,6 +37,8 @@ pub const RENDER_DISTANCE: i32 = 4;
 const MAX_DT: f32 = 0.1;
 /// Block reach distance (raycast range), blocks.
 const REACH: f32 = 5.0;
+/// World save location.
+const SAVE_FILE: &str = "saves/world.dat";
 
 pub struct App {
     renderer: Option<Renderer>,
@@ -81,10 +83,27 @@ impl ApplicationHandler for App {
             Ok(renderer) => {
                 let registry = BlockRegistry::with_defaults();
                 self.hotbar = Hotbar::from_registry(&registry);
-                let manager = ChunkManager::new(registry, WORLD_SEED, RENDER_DISTANCE);
+
+                // Stage 8: load saved world if present, else generate from seed.
+                let manager = if std::path::Path::new(SAVE_FILE).exists() {
+                    match ChunkManager::load_saved(SAVE_FILE, registry, RENDER_DISTANCE) {
+                        Ok(m) => m,
+                        Err(err) => {
+                            eprintln!("failed to load save ({err}); starting new world");
+                            ChunkManager::new(
+                                BlockRegistry::with_defaults(),
+                                WORLD_SEED,
+                                RENDER_DISTANCE,
+                            )
+                        }
+                    }
+                } else {
+                    ChunkManager::new(registry, WORLD_SEED, RENDER_DISTANCE)
+                };
 
                 // Spawn the player standing on the generated terrain.
-                let ground = rustcraft::worldgen::terrain_height(0, 0, WORLD_SEED) as f32;
+                let seed = manager.seed();
+                let ground = rustcraft::worldgen::terrain_height(0, 0, seed) as f32;
                 self.player = Player::new(glam::Vec3::new(0.5, ground + 2.0, 0.5));
 
                 self.chunks = Some(manager);
@@ -100,7 +119,10 @@ impl ApplicationHandler for App {
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => {
+                self.save();
+                event_loop.exit();
+            }
             WindowEvent::Resized(size) => {
                 if let Some(renderer) = self.renderer.as_mut() {
                     renderer.resize(size.width, size.height);
@@ -234,9 +256,48 @@ impl App {
 
         match code {
             KeyCode::KeyF => self.player.toggle_fly(),
+            KeyCode::F5 => self.save(),
+            KeyCode::F9 => self.load(),
             KeyCode::Escape => self.set_cursor_grab(!self.cursor_grabbed),
             _ => {}
         }
+    }
+
+    /// Save modified chunks + seed to disk (atomic). `saves/` is created if needed.
+    fn save(&self) {
+        let Some(chunks) = self.chunks.as_ref() else {
+            return;
+        };
+        if let Some(parent) = std::path::Path::new(SAVE_FILE).parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Err(err) = chunks.save_modified(SAVE_FILE) {
+            eprintln!("failed to save world: {err}");
+        }
+    }
+
+    /// Reload world from disk.
+    fn load(&mut self) {
+        if !std::path::Path::new(SAVE_FILE).exists() {
+            return;
+        }
+        let registry = BlockRegistry::with_defaults();
+        match ChunkManager::load_saved(SAVE_FILE, registry, RENDER_DISTANCE) {
+            Ok(mut mgr) => {
+                // upload remeshed chunks next frame
+                mgr.update(self.player_eye_block());
+                self.chunks = Some(mgr);
+                if let Some(renderer) = self.renderer.as_mut() {
+                    renderer.retain_chunks(|_| false); // clear GPU meshes; re-uploaded from drained changes
+                }
+            }
+            Err(err) => eprintln!("failed to load world: {err}"),
+        }
+    }
+
+    fn player_eye_block(&self) -> BlockPos {
+        let e = self.player.eye();
+        BlockPos::new(e.x.floor() as i32, e.y.floor() as i32, e.z.floor() as i32)
     }
 
     /// Left-click break, right-click place aimed block.

@@ -10,6 +10,7 @@ pub mod hotbar;
 pub mod mesh;
 pub mod player;
 pub mod raycast;
+pub mod save;
 pub mod texture;
 pub mod world;
 pub mod worldgen;
