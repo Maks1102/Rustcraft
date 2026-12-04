@@ -41,6 +41,9 @@ pub struct Renderer {
     light_buffer: wgpu::Buffer,
     sky_pipeline: wgpu::RenderPipeline,
     sky_bind_group: wgpu::BindGroup,
+    ui_pipeline: wgpu::RenderPipeline,
+    ui_buffer: wgpu::Buffer,
+    ui_verts: Vec<UiVertex>,
     atlas_bind_group: wgpu::BindGroup,
     /// day/night clock `[0,1)`.
     time_of_day: f32,
@@ -196,6 +199,55 @@ impl Renderer {
             }],
         });
 
+        // minimal screen-space UI pipeline
+        let ui_shader = device.create_shader_module(wgpu::include_wgsl!("ui.wgsl"));
+        let ui_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("ui-pipeline"),
+            layout: Some(
+                &device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("ui-pl"),
+                    bind_group_layouts: &[],
+                    immediate_size: 0,
+                }),
+            ),
+            vertex: wgpu::VertexState {
+                module: &ui_shader,
+                entry_point: Some("vs_ui"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<UiVertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &[
+                        wgpu::VertexAttribute {
+                            offset: 0,
+                            shader_location: 0,
+                            format: wgpu::VertexFormat::Float32x2,
+                        },
+                        wgpu::VertexAttribute {
+                            offset: 8,
+                            shader_location: 1,
+                            format: wgpu::VertexFormat::Float32x3,
+                        },
+                    ],
+                })],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &ui_shader,
+                entry_point: Some("fs_ui"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: color_format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
         // procedural texture atlas
         let registry = rustcraft::world::BlockRegistry::with_defaults();
         let atlas = rustcraft::texture::build_atlas(&registry);
@@ -207,6 +259,11 @@ impl Renderer {
         );
 
         let depth_view = create_depth_view(&device, width, height);
+        let ui_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("ui"),
+            contents: &[],
+            usage: wgpu::BufferUsages::VERTEX,
+        });
 
         Ok(Self {
             window,
@@ -221,6 +278,9 @@ impl Renderer {
             light_buffer,
             sky_pipeline,
             sky_bind_group,
+            ui_pipeline,
+            ui_buffer,
+            ui_verts: Vec::new(),
             atlas_bind_group,
             camera,
             depth_view,
@@ -393,9 +453,38 @@ impl Renderer {
             for mesh in self.render_chunks.values() {
                 draw_parts(&mut pass, &mesh.transparent);
             }
+
+            // ---- screen-space UI (inventory screen, etc.) ----
+            if !self.ui_verts.is_empty() {
+                pass.set_pipeline(&self.ui_pipeline);
+                pass.set_vertex_buffer(0, self.ui_buffer.slice(..));
+                pass.draw(0..self.ui_verts.len() as u32, 0..1);
+            }
         }
 
         self.queue.submit(std::iter::once(encoder.finish()));
+    }
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct UiVertex {
+    pub pos: [f32; 2],
+    pub color: [f32; 3],
+}
+
+impl Renderer {
+    /// Replace screen-space UI vertices (NDC `[-1,1]` + RGB).
+    pub fn set_ui(&mut self, verts: Vec<UiVertex>) {
+        let bytes = bytemuck::cast_slice(&verts);
+        self.ui_buffer = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("ui"),
+                contents: bytes,
+                usage: wgpu::BufferUsages::VERTEX,
+            });
+        self.ui_verts = verts;
     }
 }
 

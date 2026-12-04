@@ -17,12 +17,14 @@ use winit::event_loop::ActiveEventLoop;
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, Window, WindowId};
 
+use rustcraft::crafting::{CraftingGrid, RecipeBook};
 use rustcraft::hotbar::Hotbar;
+use rustcraft::inventory::{Inventory, InventoryScreen};
 use rustcraft::player::{Input, Player};
 use rustcraft::raycast::raycast;
 use rustcraft::world::{AIR, BlockPos, BlockRegistry, ChunkManager};
 
-use crate::renderer::Renderer;
+use crate::renderer::{Renderer, UiVertex};
 
 const WINDOW_TITLE: &str = "Rustcraft";
 const INITIAL_WIDTH: u32 = 1280;
@@ -51,6 +53,13 @@ pub struct App {
     cursor_grabbed: bool,
     hotbar: Hotbar,
     day_night: bool,
+    /// Stage 10 inventory + screen.
+    inventory: Inventory,
+    screen: InventoryScreen,
+    crafting: CraftingGrid,
+    recipes: RecipeBook,
+    /// A `block.color` lookup source; cloned registry for rendering + ids.
+    registry: BlockRegistry,
 }
 
 impl Default for App {
@@ -64,6 +73,11 @@ impl Default for App {
             cursor_grabbed: false,
             hotbar: Hotbar::new(vec![AIR]),
             day_night: false,
+            inventory: Inventory::new(36),
+            screen: InventoryScreen::default(),
+            crafting: CraftingGrid::new(2),
+            recipes: RecipeBook::new(),
+            registry: BlockRegistry::with_defaults(),
         }
     }
 }
@@ -87,6 +101,8 @@ impl ApplicationHandler for App {
             Ok(renderer) => {
                 let registry = BlockRegistry::with_defaults();
                 self.hotbar = Hotbar::from_registry(&registry);
+                self.registry = registry.clone();
+                self.recipes = RecipeBook::for_registry(&self.registry);
 
                 // Stage 8: load saved world if present, else generate from seed.
                 let manager = if std::path::Path::new(SAVE_FILE).exists() {
@@ -187,8 +203,10 @@ impl ApplicationHandler for App {
 
         // compute input before borrowing renderer/chunks mutably
         let input = self.current_input();
+        let ui_verts = self.build_ui();
 
         if let (Some(renderer), Some(chunks)) = (self.renderer.as_mut(), self.chunks.as_mut()) {
+            renderer.set_ui(ui_verts);
             // --- stream chunks around the player FIRST, so collision sees loaded terrain ---
             let pre = self.player.eye();
             let viewer = BlockPos::new(
@@ -233,6 +251,38 @@ impl ApplicationHandler for App {
     }
 }
 
+/// Build screen-space UI vertices for the inventory screen (empty when closed).
+fn rect(x: f32, y: f32, w: f32, h: f32, color: [f32; 3]) -> [UiVertex; 6] {
+    let (x0, x1) = (x, x + w);
+    let (y0, y1) = (y, y + h);
+    [
+        UiVertex {
+            pos: [x0, y0],
+            color,
+        },
+        UiVertex {
+            pos: [x1, y0],
+            color,
+        },
+        UiVertex {
+            pos: [x1, y1],
+            color,
+        },
+        UiVertex {
+            pos: [x0, y0],
+            color,
+        },
+        UiVertex {
+            pos: [x1, y1],
+            color,
+        },
+        UiVertex {
+            pos: [x0, y1],
+            color,
+        },
+    ]
+}
+
 impl App {
     fn current_input(&self) -> Input {
         let has = |c: KeyCode| self.keys.contains(&c);
@@ -268,6 +318,12 @@ impl App {
         match code {
             KeyCode::KeyF => self.player.toggle_fly(),
             KeyCode::KeyT => self.day_night = !self.day_night,
+            KeyCode::KeyE => {
+                self.screen.toggle();
+                // release the cursor while inventory is open
+                self.set_cursor_grab(!self.screen.open);
+            }
+            KeyCode::KeyC => self.craft(),
             KeyCode::F5 => self.save(),
             KeyCode::F9 => self.load(),
             KeyCode::Escape => self.set_cursor_grab(!self.cursor_grabbed),
@@ -329,18 +385,70 @@ impl App {
 
         match button {
             MouseButton::Left => {
+                // break -> collect the block into inventory (stage 10)
+                let broken = chunks.get_block(hit.block_pos);
+                if broken != AIR {
+                    self.inventory.add(broken, 1);
+                }
                 chunks.set_block(hit.block_pos, AIR);
             }
             MouseButton::Right => {
                 let place = hit.prev_pos;
                 let block = self.hotbar.selected_block();
-                // don't place air, don't place inside the player
-                if block != AIR && !self.player.occupies(place) {
+                // don't place air, don't place inside the player, and require an item in inventory
+                if block != AIR
+                    && !self.player.occupies(place)
+                    && self.inventory.remove(block, 1) == 1
+                {
                     chunks.set_block(place, block);
                 }
             }
             _ => {}
         }
+    }
+
+    /// Build screen-space inventory UI (empty when closed).
+    /// Craft one recipe from the crafting grid into inventory.
+    fn craft(&mut self) {
+        if let Some(recipe) = self.recipes.find_match(&self.crafting).cloned()
+            && let Some(out) = self.crafting.craft(&recipe)
+        {
+            self.inventory.add(out.block, out.count);
+        }
+    }
+
+    fn build_ui(&self) -> Vec<UiVertex> {
+        if !self.screen.open {
+            return Vec::new();
+        }
+        let mut v = Vec::new();
+        // dim background
+        v.extend(rect(-1.0, -1.0, 2.0, 2.0, [0.0, 0.0, 0.0]));
+        // 36-slot grid (9 cols x 4 rows) centered
+        let slots = self.inventory.slots();
+        let cols = 9;
+        let slot = 0.09f32;
+        let start_x = -0.45;
+        let start_y = 0.30;
+        for (i, s) in slots.iter().enumerate() {
+            let col = (i % cols) as f32;
+            let row = (i / cols) as f32;
+            let x = start_x + col * slot;
+            let y = start_y - row * slot;
+            // slot background
+            v.extend(rect(x, y, slot * 0.9, slot * 0.9, [0.25, 0.25, 0.28]));
+            // item color + a size hint from count
+            if let Some(stack) = s {
+                let color = self
+                    .registry
+                    .get(stack.block)
+                    .map(|b| b.color)
+                    .unwrap_or([1.0, 1.0, 1.0]);
+                let fill = slot * 0.9 * (stack.count as f32 / 64.0).clamp(0.15, 1.0);
+                v.extend(rect(x, y, fill, fill, color));
+            }
+        }
+        v
     }
 
     fn set_cursor_grab(&mut self, grab: bool) {

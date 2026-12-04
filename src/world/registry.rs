@@ -7,6 +7,7 @@ use super::block::{AIR, Block, BlockId};
 /// Owns all known block kinds. One per world; ids are indices into `blocks`.
 ///
 /// `AIR` (id `0`) is always registered first, so `id == AIR` iff it is air.
+#[derive(Clone)]
 pub struct BlockRegistry {
     blocks: Vec<Block>,
     by_name: HashMap<String, BlockId>,

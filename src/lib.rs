@@ -6,7 +6,9 @@
 #![forbid(unsafe_code)]
 
 pub mod camera;
+pub mod crafting;
 pub mod hotbar;
+pub mod inventory;
 pub mod lighting;
 pub mod mesh;
 pub mod player;
