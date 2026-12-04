@@ -334,7 +334,7 @@ mod tests {
         m.update(BlockPos::new(0, 0, 0));
         m.wait_for_meshes(Duration::from_secs(10));
         // ground chunk produces triangles
-        let total_tris: usize = m.meshes().values().map(|m| m.triangle_count()).sum();
+        let total_tris: usize = m.meshes().values().map(|m| m.opaque.triangle_count()).sum();
         assert!(total_tris > 0, "streamed terrain should produce geometry");
     }
 

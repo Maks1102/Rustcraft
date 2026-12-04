@@ -25,29 +25,106 @@ impl BlockRegistry {
     }
 
     /// A registry pre-populated with `AIR` plus common vanilla-style blocks.
+    ///
+    /// `tiles` reference procedural-atlas tile indices (see `crate::texture`). Grass uses
+    /// distinct top/side/bottom tiles (per-face textures).
     pub fn with_defaults() -> Self {
         let mut r = Self::new();
-        // (name, solid, opaque)
-        let defaults: &[(&str, bool, bool)] = &[
-            ("stone", true, true),
-            ("dirt", true, true),
-            ("grass", true, true),
-            ("sand", true, true),
-            ("gravel", true, true),
-            ("bedrock", true, true),
-            ("wood", true, true),
-            ("leaves", true, false),
-            ("glass", true, false),
-            ("water", false, false),
-        ];
-        for &(name, solid, opaque) in defaults {
-            r.register(Block {
-                name: name.to_string(),
-                solid,
-                opaque,
-                replaceable: name == "water",
-            });
-        }
+        // helper closure can't move r; just construct blocks explicitly.
+        let mk = |name: &str, solid, opaque, replaceable, color, tiles| Block {
+            name: name.to_string(),
+            solid,
+            opaque,
+            replaceable,
+            color,
+            tiles,
+        };
+        use super::block::FaceTextures as FT;
+        use crate::texture::tile;
+
+        // tile order matches `crate::texture::tile`; see texture.rs
+        r.register(mk(
+            "stone",
+            true,
+            true,
+            false,
+            [0.5, 0.5, 0.5],
+            FT::all(tile::STONE),
+        ));
+        r.register(mk(
+            "dirt",
+            true,
+            true,
+            false,
+            [0.45, 0.32, 0.22],
+            FT::all(tile::DIRT),
+        ));
+        // grass: green top, dirt bottom, grassy side  (per-face textures)
+        r.register(mk(
+            "grass",
+            true,
+            true,
+            false,
+            [0.36, 0.55, 0.28],
+            FT::new(tile::GRASS_TOP, tile::DIRT, tile::GRASS_SIDE),
+        ));
+        r.register(mk(
+            "sand",
+            true,
+            true,
+            false,
+            [0.82, 0.78, 0.55],
+            FT::all(tile::SAND),
+        ));
+        r.register(mk(
+            "gravel",
+            true,
+            true,
+            false,
+            [0.45, 0.43, 0.42],
+            FT::all(tile::GRAVEL),
+        ));
+        r.register(mk(
+            "bedrock",
+            true,
+            true,
+            false,
+            [0.1, 0.1, 0.1],
+            FT::all(tile::BEDROCK),
+        ));
+        r.register(mk(
+            "wood",
+            true,
+            true,
+            false,
+            [0.4, 0.28, 0.16],
+            FT::all(tile::WOOD),
+        ));
+        // transparent (rendered in the transparent pass)
+        r.register(mk(
+            "leaves",
+            true,
+            false,
+            false,
+            [0.25, 0.45, 0.2],
+            FT::all(tile::LEAVES),
+        ));
+        r.register(mk(
+            "glass",
+            true,
+            false,
+            false,
+            [0.8, 0.9, 0.95],
+            FT::all(tile::GLASS),
+        ));
+        r.register(mk(
+            "water",
+            false,
+            false,
+            true,
+            [0.2, 0.4, 0.8],
+            FT::all(tile::WATER),
+        ));
         r
     }
 

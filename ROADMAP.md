@@ -55,11 +55,11 @@ assets/
 
 ### Phase B — Playable
 
-- [ ] **Stage 5 — First-person player.** Mouse-look, WASD, gravity, voxel collision (axis-separated
+- [x] **Stage 5 — First-person player.** Mouse-look, WASD, gravity, voxel collision (axis-separated
       sweep), jump, sprint, creative fly toggle. Frame-rate-independent movement.
-- [ ] **Stage 6 — Block interaction.** Voxel raycast (DDA), break/place, remesh affected chunks,
+- [x] **Stage 6 — Block interaction.** Voxel raycast (DDA), break/place, remesh affected chunks,
       simple hotbar + block selection.
-- [ ] **Stage 7 — Block variety & textures.** Block registry data, texture atlas, per-face
+- [x] **Stage 7 — Block variety & textures.** Block registry data, texture atlas, per-face
       textures, transparency pass ordering for water/glass.
 
 ### Phase C — Game
