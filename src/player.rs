@@ -169,24 +169,24 @@ impl Player {
         false
     }
 
-    /// Is there solid ground directly below **any** part of the player's footprint at `p`?
-    /// (Used for sneaking edge-safety: block a move that would leave you completely
-    /// unsupported, but allow moving inward on an edge.)
+    /// Is the player's footprint at `p` **fully supported** — every cell under it has solid
+    /// ground directly below? (Sneaking edge-safety.) Footprint shrunk by `EPSILON`, matching
+    /// `collides_at`, so a cell you're merely *touching* doesn't count.
     fn ground_below(&self, p: Vec3, is_solid: &IsSolid) -> bool {
         let half = self.width * 0.5;
         let below_y = (p.y - EPSILON).floor() as i32; // cell player rests on top of
-        let x0 = (p.x - half).floor() as i32;
-        let x1 = ((p.x + half).ceil() as i32) - 1;
-        let z0 = (p.z - half).floor() as i32;
-        let z1 = ((p.z + half).ceil() as i32) - 1;
+        let x0 = (p.x - half + EPSILON).floor() as i32;
+        let x1 = ((p.x + half - EPSILON).ceil() as i32) - 1;
+        let z0 = (p.z - half + EPSILON).floor() as i32;
+        let z1 = ((p.z + half - EPSILON).ceil() as i32) - 1;
         for bz in z0..=z1 {
             for bx in x0..=x1 {
-                if is_solid(BlockPos::new(bx, below_y, bz)) {
-                    return true;
+                if !is_solid(BlockPos::new(bx, below_y, bz)) {
+                    return false; // an unsupported cell -> would step off
                 }
             }
         }
-        false
+        true
     }
 
     /// Frame-rate-independent update. `dt` seconds. `is_solid` queries world voxels.
@@ -233,7 +233,9 @@ impl Player {
         let dz = self.velocity.z * dt;
 
         // sneaking on the ground: can't step off a ledge (must stay supported)
-        let sneaking_on_ground = !self.flying && input.sneak && self.on_ground;
+        let sneaking_on_ground = !self.flying
+            && input.sneak
+            && (self.on_ground || self.ground_below(self.position, is_solid));
 
         // --- axis-separated collision: X, then Z, then Y (slide along walls) ---
         if self.move_axis(0, dx, is_solid, sneaking_on_ground) {

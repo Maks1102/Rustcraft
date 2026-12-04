@@ -137,7 +137,16 @@ impl ApplicationHandler for App {
         let input = self.current_input();
 
         if let (Some(renderer), Some(chunks)) = (self.renderer.as_mut(), self.chunks.as_mut()) {
-            // --- player update ---
+            // --- stream chunks around the player FIRST, so collision sees loaded terrain ---
+            let pre = self.player.eye();
+            let viewer = BlockPos::new(
+                pre.x.floor() as i32,
+                pre.y.floor() as i32,
+                pre.z.floor() as i32,
+            );
+            chunks.update(viewer);
+
+            // --- player update (collision + sneaking read the loaded world) ---
             let is_solid = |p: BlockPos| chunks.registry().is_solid(chunks.world().get_block(p));
             self.player.update(dt, &input, &is_solid);
 
@@ -149,13 +158,7 @@ impl ApplicationHandler for App {
             cam.target = eye + forward;
             cam.up = glam::Vec3::Y;
 
-            // --- stream chunks around the player + upload changed meshes ---
-            let viewer = BlockPos::new(
-                eye.x.floor() as i32,
-                eye.y.floor() as i32,
-                eye.z.floor() as i32,
-            );
-            chunks.update(viewer);
+            // --- upload changed meshes ---
             let (changed, removed) = chunks.drain_changed();
             for (pos, mesh) in changed {
                 renderer.upload_chunk(pos, &mesh);
