@@ -418,13 +418,48 @@ impl App {
     }
 
     fn build_ui(&self) -> Vec<UiVertex> {
-        if !self.screen.open {
-            return Vec::new();
-        }
         let mut v = Vec::new();
+
+        // --- always-visible hotbar (bottom centre, 9 slots, selected highlighted) ---
+        let n = self.hotbar.len().min(9);
+        let slot = 0.08f32;
+        let start_x = -(n as f32 * slot) / 2.0;
+        let hy = -0.95;
+        for i in 0..n {
+            let x = start_x + i as f32 * slot;
+            let selected = i == self.hotbar.selected_index();
+            let bg = if selected {
+                [0.9, 0.9, 0.95]
+            } else {
+                [0.25, 0.25, 0.28]
+            };
+            v.extend(rect(x, hy, slot * 0.9, slot * 0.9, bg));
+            // block swatch
+            let block = self.hotbar.slots().get(i).copied().unwrap_or(AIR);
+            if block != AIR {
+                let color = self
+                    .registry
+                    .get(block)
+                    .map(|b| b.color)
+                    .unwrap_or([1.0, 1.0, 1.0]);
+                v.extend(rect(
+                    x + slot * 0.08,
+                    hy + slot * 0.08,
+                    slot * 0.74,
+                    slot * 0.74,
+                    color,
+                ));
+            }
+        }
+
+        if !self.screen.open {
+            return v;
+        }
+
+        // --- inventory screen (E) ---
         // dim background
         v.extend(rect(-1.0, -1.0, 2.0, 2.0, [0.0, 0.0, 0.0]));
-        // 36-slot grid (9 cols x 4 rows) centered
+        // 36-slot grid (9 cols x 4 rows)
         let slots = self.inventory.slots();
         let cols = 9;
         let slot = 0.09f32;
@@ -435,9 +470,7 @@ impl App {
             let row = (i / cols) as f32;
             let x = start_x + col * slot;
             let y = start_y - row * slot;
-            // slot background
             v.extend(rect(x, y, slot * 0.9, slot * 0.9, [0.25, 0.25, 0.28]));
-            // item color + a size hint from count
             if let Some(stack) = s {
                 let color = self
                     .registry
