@@ -2,6 +2,8 @@
 //!
 //! See `ROADMAP.md` for the staged plan.
 
+#![forbid(unsafe_code)]
+
 mod app;
 mod renderer;
 

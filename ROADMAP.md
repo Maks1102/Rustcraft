@@ -26,7 +26,8 @@ next stage until the current one works.
 
 ```
 src/
-  main.rs        entry point
+  main.rs        binary entry point
+  lib.rs         library root (game systems live here)
   app.rs         winit event loop + input state
   renderer/      wgpu setup, pipelines, shaders (WGSL)
   world/         blocks, chunks, world gen, streaming
@@ -45,11 +46,11 @@ assets/
 - [x] **Stage 0 — Skeleton.** Cargo project, `.gitignore`, README, this roadmap, `cargo check` green.
 - [x] **Stage 1 — Window & clear.** `winit` window + `wgpu` device/surface; render a solid clear
       color every frame; handle resize; close cleanly. Goal: a reliable render loop.
-- [ ] **Stage 2 — Voxel world model.** `Block` registry, `Chunk` (16×16×16), chunk coordinates,
+- [x] **Stage 2 — Voxel world model.** `Block` registry, `Chunk` (16×16×16), chunk coordinates,
       `get_block`/`set_block`, air handling. No rendering. Heavy unit tests. 
-- [ ] **Stage 3 — Render one chunk.** Camera (view/proj), WGSL shader, vertex/index buffers,
+- [x] **Stage 3 — Render one chunk.** Camera (view/proj), WGSL shader, vertex/index buffers,
       naive meshing with **face culling** (only emit faces between solid↔air). First visible blocks.
-- [ ] **Stage 4 — Streaming world.** Procedural terrain (noise heightmap), infinite chunks,
+- [x] **Stage 4 — Streaming world.** Procedural terrain (noise heightmap), infinite chunks,
       load/unload around player, meshing off the main thread, chunk dirty-remeshing.
 
 ### Phase B — Playable
