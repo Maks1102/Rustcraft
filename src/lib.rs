@@ -7,5 +7,6 @@
 
 pub mod camera;
 pub mod mesh;
+pub mod player;
 pub mod world;
 pub mod worldgen;
