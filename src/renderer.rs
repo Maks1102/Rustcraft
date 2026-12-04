@@ -38,7 +38,12 @@ pub struct Renderer {
     transparent_pipeline: wgpu::RenderPipeline,
     camera_buffer: wgpu::Buffer,
     camera_bind_group: wgpu::BindGroup,
+    light_buffer: wgpu::Buffer,
+    sky_pipeline: wgpu::RenderPipeline,
+    sky_bind_group: wgpu::BindGroup,
     atlas_bind_group: wgpu::BindGroup,
+    /// day/night clock `[0,1)`.
+    time_of_day: f32,
     camera: Camera,
     depth_view: wgpu::TextureView,
     /// Per-chunk GPU meshes, keyed by world chunk position.
@@ -100,21 +105,94 @@ impl Renderer {
         let opaque_pipeline = create_voxel_pipeline(&device, color_format, false);
         let transparent_pipeline = create_voxel_pipeline(&device, color_format, true);
 
-        // camera uniform
+        // camera + light uniforms (group 0)
         let mut camera = Camera::default();
         camera.set_aspect(width, height);
         let camera_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("camera-uniform"),
-            contents: bytemuck::bytes_of(&camera.view_proj_cols()),
+            contents: bytemuck::bytes_of(&CameraUniform::from_camera(&camera)),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let light = LightUniform::default_for(width, height);
+        let light_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("light-uniform"),
+            contents: bytemuck::bytes_of(&light),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
         let camera_layout = opaque_pipeline.get_bind_group_layout(0);
         let camera_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("camera-bind-group"),
             layout: &camera_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: camera_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: light_buffer.as_entire_binding(),
+                },
+            ],
+        });
+
+        // sky pipeline (fullscreen gradient) reads light only
+        let sky_shader = device.create_shader_module(wgpu::include_wgsl!("sky.wgsl"));
+        let sky_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("sky-layout"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+        let sky_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("sky-pipeline"),
+            layout: Some(
+                &device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("sky-pl"),
+                    bind_group_layouts: &[Some(&sky_layout)],
+                    immediate_size: 0,
+                }),
+            ),
+            vertex: wgpu::VertexState {
+                module: &sky_shader,
+                entry_point: Some("vs_sky"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::Always),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &sky_shader,
+                entry_point: Some("fs_sky"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: color_format,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let sky_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("sky-bind-group"),
+            layout: &sky_layout,
             entries: &[wgpu::BindGroupEntry {
                 binding: 0,
-                resource: camera_buffer.as_entire_binding(),
+                resource: light_buffer.as_entire_binding(),
             }],
         });
 
@@ -140,15 +218,31 @@ impl Renderer {
             transparent_pipeline,
             camera_buffer,
             camera_bind_group,
+            light_buffer,
+            sky_pipeline,
+            sky_bind_group,
             atlas_bind_group,
             camera,
             depth_view,
+            time_of_day: 0.5, // noon; day/night optional
             render_chunks: HashMap::new(),
         })
     }
 
     pub fn window(&self) -> &Window {
         &self.window
+    }
+
+    /// Set time of day `[0,1)`; `0.5` noon. Drives sun direction + sky (day/night).
+    pub fn set_time_of_day(&mut self, t: f32) {
+        self.time_of_day = t.rem_euclid(1.0);
+    }
+
+    /// Advance day/night by `dt_seconds` at `day_length_seconds`.
+    pub fn advance_time(&mut self, dt_seconds: f32, day_length_seconds: f32) {
+        if day_length_seconds > 0.0 {
+            self.time_of_day = (self.time_of_day + dt_seconds / day_length_seconds).rem_euclid(1.0);
+        }
     }
 
     pub fn camera_mut(&mut self) -> &mut Camera {
@@ -238,12 +332,15 @@ impl Renderer {
     }
 
     fn render_scene(&self, texture: &wgpu::Texture) {
-        // update camera uniform
+        // update camera + light uniforms
         self.queue.write_buffer(
             &self.camera_buffer,
             0,
-            bytemuck::bytes_of(&self.camera.view_proj_cols()),
+            bytemuck::bytes_of(&CameraUniform::from_camera(&self.camera)),
         );
+        let light = LightUniform::for_time(self.time_of_day, self.config.width, self.config.height);
+        self.queue
+            .write_buffer(&self.light_buffer, 0, bytemuck::bytes_of(&light));
 
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
 
@@ -276,6 +373,12 @@ impl Renderer {
                 ..Default::default()
             });
 
+            // ---- sky (fullscreen gradient, drawn first, no depth write) ----
+            pass.set_pipeline(&self.sky_pipeline);
+            pass.set_bind_group(0, &self.sky_bind_group, &[]);
+            pass.draw(0..3, 0..1);
+
+            // world
             pass.set_bind_group(0, &self.camera_bind_group, &[]);
             pass.set_bind_group(1, &self.atlas_bind_group, &[]);
 
@@ -293,6 +396,80 @@ impl Renderer {
         }
 
         self.queue.submit(std::iter::once(encoder.finish()));
+    }
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
+struct CameraUniform {
+    view_proj: [[f32; 4]; 4],
+    camera_pos: [f32; 3],
+    _pad: f32,
+}
+
+impl CameraUniform {
+    fn from_camera(cam: &Camera) -> Self {
+        Self {
+            view_proj: cam.view_proj_cols(),
+            camera_pos: cam.eye.to_array(),
+            _pad: 0.0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
+struct LightUniform {
+    sun_dir: [f32; 3],
+    sun_intensity: f32,
+    sun_color: [f32; 3],
+    ambient: f32,
+    fog_color: [f32; 3],
+    fog_near: f32,
+    fog_far: f32,
+    screen_height: f32,
+    _pad2: f32,
+    _pad3: f32,
+}
+
+impl LightUniform {
+    fn for_time(time_of_day: f32, _width: u32, height: u32) -> Self {
+        let sun_dir = rustcraft::lighting::sun_direction(time_of_day).to_array();
+        let day = rustcraft::lighting::is_day(time_of_day);
+        let sun_intensity = if day { 0.75 } else { 0.05 };
+        let ambient = if day { 0.45 } else { 0.18 };
+        let sun_color = if day {
+            [1.0, 0.98, 0.92]
+        } else {
+            [0.4, 0.45, 0.7]
+        };
+        // horizon/fog color; night darker
+        let fog_color = if day {
+            [0.62, 0.78, 0.92]
+        } else {
+            [0.05, 0.06, 0.10]
+        };
+        Self {
+            sun_dir,
+            sun_intensity,
+            sun_color,
+            ambient,
+            fog_color,
+            fog_near: 0.55 * RENDER_FOG_FAR,
+            fog_far: RENDER_FOG_FAR,
+            screen_height: height.max(1) as f32,
+            _pad2: 0.0,
+            _pad3: 0.0,
+        }
+    }
+}
+
+/// Fog far distance; scales with render distance.
+const RENDER_FOG_FAR: f32 = 4.0 * 16.0; // ~render_distance chunks * chunk_size
+
+impl LightUniform {
+    fn default_for(width: u32, height: u32) -> Self {
+        Self::for_time(0.5, width, height)
     }
 }
 
@@ -375,6 +552,16 @@ fn vertex_layout() -> wgpu::VertexBufferLayout<'static> {
                 shader_location: 2,
                 format: wgpu::VertexFormat::Float32,
             }, // shade
+            wgpu::VertexAttribute {
+                offset: 24,
+                shader_location: 3,
+                format: wgpu::VertexFormat::Float32x3,
+            }, // normal
+            wgpu::VertexAttribute {
+                offset: 36,
+                shader_location: 4,
+                format: wgpu::VertexFormat::Float32,
+            }, // ao
         ],
     }
 }
@@ -522,17 +709,28 @@ mod tests {
             camera.set_aspect(w, h);
             let camera_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("camera"),
-                contents: bytemuck::bytes_of(&camera.view_proj_cols()),
+                contents: bytemuck::bytes_of(&CameraUniform::from_camera(&camera)),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+            let light_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("light"),
+                contents: bytemuck::bytes_of(&LightUniform::default_for(w, h)),
                 usage: wgpu::BufferUsages::UNIFORM,
             });
             let bgl = pipeline.get_bind_group_layout(0);
             let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("camera"),
                 layout: &bgl,
-                entries: &[wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: camera_buffer.as_entire_binding(),
-                }],
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: camera_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: light_buffer.as_entire_binding(),
+                    },
+                ],
             });
 
             let vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {

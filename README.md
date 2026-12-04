@@ -52,5 +52,6 @@ If you use the **`x86_64-pc-windows-gnu`** toolchain instead, `dlltool` needs a 
 - **Stage 6:** block interaction (break/place, raycast, hotbar) ✅
 - **Stage 7:** block variety + textures (procedural atlas, per-face, transparency) ✅
 - **Stage 8:** world persistence (versioned, atomic, seed) ✅
+- **Stage 9:** lighting & atmosphere (AO, sunlight, smooth, sky, fog, day/night) ✅
 
 

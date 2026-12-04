@@ -7,6 +7,7 @@
 
 pub mod camera;
 pub mod hotbar;
+pub mod lighting;
 pub mod mesh;
 pub mod player;
 pub mod raycast;

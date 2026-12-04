@@ -35,6 +35,8 @@ pub const RENDER_DISTANCE: i32 = 4;
 
 /// Clamp frame `dt` to avoid huge steps after a stall.
 const MAX_DT: f32 = 0.1;
+/// Day/night: seconds for a full day cycle (optional; **T** toggles).
+const DAY_LENGTH_SECS: f32 = 600.0;
 /// Block reach distance (raycast range), blocks.
 const REACH: f32 = 5.0;
 /// World save location.
@@ -48,6 +50,7 @@ pub struct App {
     last_frame: Instant,
     cursor_grabbed: bool,
     hotbar: Hotbar,
+    day_night: bool,
 }
 
 impl Default for App {
@@ -60,6 +63,7 @@ impl Default for App {
             last_frame: Instant::now(),
             cursor_grabbed: false,
             hotbar: Hotbar::new(vec![AIR]),
+            day_night: false,
         }
     }
 }
@@ -206,6 +210,13 @@ impl ApplicationHandler for App {
             cam.target = eye + forward;
             cam.up = glam::Vec3::Y;
 
+            // --- day/night (optional) ---
+            if self.day_night {
+                renderer.advance_time(dt, DAY_LENGTH_SECS);
+            } else {
+                renderer.set_time_of_day(0.5); // noon
+            }
+
             // --- upload changed meshes ---
             let (changed, removed) = chunks.drain_changed();
             for (pos, mesh) in changed {
@@ -256,6 +267,7 @@ impl App {
 
         match code {
             KeyCode::KeyF => self.player.toggle_fly(),
+            KeyCode::KeyT => self.day_night = !self.day_night,
             KeyCode::F5 => self.save(),
             KeyCode::F9 => self.load(),
             KeyCode::Escape => self.set_cursor_grab(!self.cursor_grabbed),
