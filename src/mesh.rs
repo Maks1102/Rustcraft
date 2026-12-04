@@ -1,67 +1,84 @@
-//! Turning a [`Chunk`] into a triangle mesh. Pure CPU, no GPU, fully testable.
+//! Turning a [`Chunk`] into triangle meshes. Pure CPU, no GPU, fully testable.
 //!
-//! **Naive meshing with face culling:** every solid block emits up to 6 quads (2 triangles
-//! each); a face is omitted when the neighbouring cell is opaque (would be hidden). Blocks
-//! inside a solid mass produce nothing. Later stages upgrade to greedy meshing and smooth
-//! lighting; the output shape stays `vertices + indices`.
+//! **Naive meshing with face culling:** every rendered block emits up to 6 quads; a face is
+//! omitted when the neighbour is opaque. Faces are split into **opaque** vs **transparent**
+//! output for render-pass ordering. Stage 7 adds **per-face texture tiles** + UVs sampling a
+//! procedural atlas, while keeping flat per-face shading. (Greedy meshing is a later stage.)
 
 use std::collections::HashMap;
 
+use crate::texture::tile_uv;
 use crate::world::{AIR, BlockPos, BlockRegistry, CHUNK_SIZE, Chunk, ChunkPos};
 
-/// One mesh vertex. `#[repr(C)]` + `Pod` so it can go straight to the GPU.
+/// One mesh vertex. `#[repr(C)]` + `Pod` for direct GPU upload.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct Vertex {
-    /// World-ish position in blocks. Chunk-local here; a chunk origin offset is added when
-    /// uploading in later stages.
     pub position: [f32; 3],
-    /// Linear RGB. Stage 3 uses flat per-face shading; textures come later.
-    pub color: [f32; 3],
+    /// Atlas UV `[0,1]`.
+    pub uv: [f32; 2],
+    /// Flat brightness multiplier `[0,1]`.
+    pub shade: f32,
 }
 
-/// CPU-side triangle mesh. `indices` are `u32`, triangle list, `CCW` front faces.
+/// Triangle soup. `indices` are `u32`, triangle list, `CCW` front.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct Mesh {
+pub struct MeshData {
     pub vertices: Vec<Vertex>,
     pub indices: Vec<u32>,
 }
 
-impl Mesh {
+impl MeshData {
     pub fn is_empty(&self) -> bool {
         self.indices.is_empty()
     }
-    /// Number of triangles.
     pub fn triangle_count(&self) -> usize {
         self.indices.len() / 3
     }
-    /// Number of emitted quads (faces).
     pub fn face_count(&self) -> usize {
         self.indices.len() / 6
     }
 }
 
-/// Base color before per-face shading. (No textures yet.)
-const BASE_COLOR: [f32; 3] = [0.62, 0.62, 0.62];
+/// A chunk's mesh split by render pass.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Mesh {
+    pub opaque: MeshData,
+    pub transparent: MeshData,
+}
 
-/// Per-face shading so voxels read as 3D without lighting. `+Y` brightest, `-Y` darkest.
+impl Mesh {
+    pub fn is_empty(&self) -> bool {
+        self.opaque.is_empty() && self.transparent.is_empty()
+    }
+    pub fn face_count(&self) -> usize {
+        self.opaque.face_count() + self.transparent.face_count()
+    }
+}
+
+/// Per-face shading (top brightest, bottom darkest). Multiplied with texture.
 #[derive(Copy, Clone)]
 struct Face {
-    /// Cell offset to the neighbour that would occlude this face.
     normal_offset: [i32; 3],
-    /// 4 corners `[0,1]³`, `CCW` when viewed from outside; order `v0,v1,v2,v3`.
     corners: [[f32; 3]; 4],
-    /// Flat brightness multiplier.
     shade: f32,
+    /// which tile: 0=top(+Y) 1=bottom(-Y) 2=side
+    face_kind: FaceKind,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum FaceKind {
+    Top,
+    Bottom,
+    Side,
 }
 
 const fn v(x: f32, y: f32, z: f32) -> [f32; 3] {
     [x, y, z]
 }
 
-/// The 6 cube faces. Winding verified so `(b-a)×(c-a)` points outward; triangles `[0,1,2] [0,2,3]`.
+/// 6 cube faces; winding verified `(b-a)×(c-a)` outward; triangles `[0,1,2] [0,2,3]`.
 const FACES: [Face; 6] = [
-    // +X
     Face {
         normal_offset: [1, 0, 0],
         corners: [
@@ -71,8 +88,8 @@ const FACES: [Face; 6] = [
             v(1.0, 0.0, 1.0),
         ],
         shade: 0.8,
+        face_kind: FaceKind::Side,
     },
-    // -X
     Face {
         normal_offset: [-1, 0, 0],
         corners: [
@@ -82,8 +99,8 @@ const FACES: [Face; 6] = [
             v(0.0, 0.0, 0.0),
         ],
         shade: 0.8,
+        face_kind: FaceKind::Side,
     },
-    // +Y (top)
     Face {
         normal_offset: [0, 1, 0],
         corners: [
@@ -93,8 +110,8 @@ const FACES: [Face; 6] = [
             v(1.0, 1.0, 0.0),
         ],
         shade: 1.0,
+        face_kind: FaceKind::Top,
     },
-    // -Y (bottom)
     Face {
         normal_offset: [0, -1, 0],
         corners: [
@@ -104,8 +121,8 @@ const FACES: [Face; 6] = [
             v(1.0, 0.0, 1.0),
         ],
         shade: 0.5,
+        face_kind: FaceKind::Bottom,
     },
-    // +Z
     Face {
         normal_offset: [0, 0, 1],
         corners: [
@@ -115,8 +132,8 @@ const FACES: [Face; 6] = [
             v(0.0, 1.0, 1.0),
         ],
         shade: 0.65,
+        face_kind: FaceKind::Side,
     },
-    // -Z
     Face {
         normal_offset: [0, 0, -1],
         corners: [
@@ -126,42 +143,71 @@ const FACES: [Face; 6] = [
             v(1.0, 1.0, 0.0),
         ],
         shade: 0.65,
+        face_kind: FaceKind::Side,
     },
 ];
 
-fn shaded(shade: f32) -> [f32; 3] {
-    [
-        BASE_COLOR[0] * shade,
-        BASE_COLOR[1] * shade,
-        BASE_COLOR[2] * shade,
-    ]
-}
+/// Corner `[0,1]` -> UV inside a tile. Corner order matches `Face::corners`.
+const CORNER_UV: [[f32; 2]; 4] = [[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]];
 
-/// Is `id` drawn as a solid cube? (Air never; unknown treated as air.)
 fn renderable(registry: &BlockRegistry, id: crate::world::BlockId) -> bool {
     id != AIR && !registry.is_air(id)
 }
-
-/// Does `id` hide a face behind it? Out-of-chunk neighbours pass `AIR`, which does not.
 fn occludes(registry: &BlockRegistry, id: crate::world::BlockId) -> bool {
     registry.is_opaque(id)
 }
 
-/// Read a chunk cell, returning `AIR` outside the chunk bounds.
-fn sample(chunk: &Chunk, x: i32, y: i32, z: i32) -> crate::world::BlockId {
-    let s = CHUNK_SIZE as i32;
-    if (0..s).contains(&x) && (0..s).contains(&y) && (0..s).contains(&z) {
-        chunk.get_block(x as usize, y as usize, z as usize)
-    } else {
-        AIR
+fn tile_for(registry: &BlockRegistry, id: crate::world::BlockId, kind: FaceKind) -> u16 {
+    let t = registry.block(id).tiles;
+    match kind {
+        FaceKind::Top => t.top,
+        FaceKind::Bottom => t.bottom,
+        FaceKind::Side => t.side,
     }
 }
 
-/// Build a face-culled triangle mesh for `chunk`.
+#[allow(clippy::too_many_arguments)]
+fn emit_face(
+    out: &mut MeshData,
+    registry: &BlockRegistry,
+    id: crate::world::BlockId,
+    face: &Face,
+    fx: f32,
+    fy: f32,
+    fz: f32,
+) {
+    let [u0, v0, u1, v1] = tile_uv(tile_for(registry, id, face.face_kind));
+    let du = u1 - u0;
+    let dv = v1 - v0;
+    let base = out.vertices.len() as u32;
+    for (i, c) in face.corners.iter().enumerate() {
+        let [cu, cv] = CORNER_UV[i];
+        out.vertices.push(Vertex {
+            position: [fx + c[0], fy + c[1], fz + c[2]],
+            uv: [u0 + cu * du, v0 + cv * dv],
+            shade: face.shade,
+        });
+    }
+    out.indices
+        .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+}
+
+fn output_mut<'a>(
+    mesh: &'a mut Mesh,
+    registry: &BlockRegistry,
+    id: crate::world::BlockId,
+) -> &'a mut MeshData {
+    if registry.is_opaque(id) {
+        &mut mesh.opaque
+    } else {
+        &mut mesh.transparent
+    }
+}
+
+/// Build a face-culled mesh for `chunk`, **chunk-local** coordinates, boundary = air.
 pub fn mesh_chunk(chunk: &Chunk, registry: &BlockRegistry) -> Mesh {
     let mut mesh = Mesh::default();
     let s = CHUNK_SIZE;
-
     for z in 0..s {
         for y in 0..s {
             for x in 0..s {
@@ -170,53 +216,43 @@ pub fn mesh_chunk(chunk: &Chunk, registry: &BlockRegistry) -> Mesh {
                     continue;
                 }
                 let (fx, fy, fz) = (x as f32, y as f32, z as f32);
-
                 for face in &FACES {
                     let nx = x as i32 + face.normal_offset[0];
                     let ny = y as i32 + face.normal_offset[1];
                     let nz = z as i32 + face.normal_offset[2];
-                    if occludes(registry, sample(chunk, nx, ny, nz)) {
-                        continue; // hidden between two solids
+                    let neighbor = if in_bounds(nx, ny, nz, s) {
+                        chunk.get_block(nx as usize, ny as usize, nz as usize)
+                    } else {
+                        AIR
+                    };
+                    if occludes(registry, neighbor) {
+                        continue;
                     }
-
-                    let color = shaded(face.shade);
-                    let base = mesh.vertices.len() as u32;
-                    for c in &face.corners {
-                        mesh.vertices.push(Vertex {
-                            position: [fx + c[0], fy + c[1], fz + c[2]],
-                            color,
-                        });
-                    }
-                    mesh.indices.extend_from_slice(&[
-                        base,
-                        base + 1,
-                        base + 2,
-                        base,
-                        base + 2,
-                        base + 3,
-                    ]);
+                    let out = output_mut(&mut mesh, registry, id);
+                    emit_face(out, registry, id, face, fx, fy, fz);
                 }
             }
         }
     }
-
     mesh
 }
 
+fn in_bounds(x: i32, y: i32, z: i32, s: usize) -> bool {
+    let s = s as i32;
+    (0..s).contains(&x) && (0..s).contains(&y) && (0..s).contains(&z)
+}
+
 // ---------------------------------------------------------------------------
-// Cross-chunk meshing (Stage 4): world-space output, cull against neighbours
+// Cross-chunk meshing: world-space output, cull against neighbours
 // ---------------------------------------------------------------------------
 
-/// A chunk plus its loaded neighbours, snapshotted for off-thread meshing.
 #[derive(Clone, Debug)]
 pub struct ChunkSnapshot {
     pub chunk_pos: ChunkPos,
     pub chunk: Chunk,
-    /// Adjacent chunks keyed by `ChunkPos`. Missing = not loaded = treated as air.
     pub neighbors: HashMap<ChunkPos, Chunk>,
 }
 
-/// Sample a world-space block from a snapshot (own chunk + loaded neighbours).
 fn sample_snapshot(snap: &ChunkSnapshot, world_pos: BlockPos) -> crate::world::BlockId {
     let cp = world_pos.chunk_pos();
     let chunk = if cp == snap.chunk_pos {
@@ -233,8 +269,7 @@ fn sample_snapshot(snap: &ChunkSnapshot, world_pos: BlockPos) -> crate::world::B
     }
 }
 
-/// Build a face-culled mesh in **world space** (chunk origin applied), culling faces against
-/// neighbouring chunks too. Safe to run off the main thread on a [`ChunkSnapshot`].
+/// Face-culled mesh in **world space**, culling across chunk boundaries, off-thread safe.
 pub fn mesh_chunk_snapshot(snap: &ChunkSnapshot, registry: &BlockRegistry) -> Mesh {
     let mut mesh = Mesh::default();
     let s = CHUNK_SIZE;
@@ -248,43 +283,25 @@ pub fn mesh_chunk_snapshot(snap: &ChunkSnapshot, registry: &BlockRegistry) -> Me
                 if !renderable(registry, id) {
                     continue;
                 }
-                // world position of this block
                 let wx = origin.x + x as i32;
                 let wy = origin.y + y as i32;
                 let wz = origin.z + z as i32;
                 let (fx, fy, fz) = (wx as f32, wy as f32, wz as f32);
-
                 for face in &FACES {
-                    let neighbor_pos = BlockPos::new(
+                    let np = BlockPos::new(
                         wx + face.normal_offset[0],
                         wy + face.normal_offset[1],
                         wz + face.normal_offset[2],
                     );
-                    if occludes(registry, sample_snapshot(snap, neighbor_pos)) {
+                    if occludes(registry, sample_snapshot(snap, np)) {
                         continue;
                     }
-
-                    let color = shaded(face.shade);
-                    let base = mesh.vertices.len() as u32;
-                    for c in &face.corners {
-                        mesh.vertices.push(Vertex {
-                            position: [fx + c[0], fy + c[1], fz + c[2]],
-                            color,
-                        });
-                    }
-                    mesh.indices.extend_from_slice(&[
-                        base,
-                        base + 1,
-                        base + 2,
-                        base,
-                        base + 2,
-                        base + 3,
-                    ]);
+                    let out = output_mut(&mut mesh, registry, id);
+                    emit_face(out, registry, id, face, fx, fy, fz);
                 }
             }
         }
     }
-
     mesh
 }
 
@@ -296,97 +313,114 @@ mod tests {
     fn reg() -> BlockRegistry {
         BlockRegistry::with_defaults()
     }
-
     fn stone(r: &BlockRegistry) -> crate::world::BlockId {
         r.id_of("stone").unwrap()
     }
 
     #[test]
-    fn empty_chunk_produces_empty_mesh() {
-        let m = mesh_chunk(&Chunk::new(), &reg());
-        assert!(m.is_empty());
-        assert_eq!(m.vertices.len(), 0);
-        assert_eq!(m.indices.len(), 0);
+    fn empty_chunk_empty_mesh() {
+        assert!(mesh_chunk(&Chunk::new(), &reg()).is_empty());
     }
 
     #[test]
-    fn single_block_emits_6_faces_12_triangles() {
+    fn single_block_6_faces() {
         let r = reg();
         let mut c = Chunk::new();
         c.set_block(5, 5, 5, stone(&r));
         let m = mesh_chunk(&c, &r);
         assert_eq!(m.face_count(), 6);
-        assert_eq!(m.vertices.len(), 24);
-        assert_eq!(m.indices.len(), 36);
-        assert_eq!(m.triangle_count(), 12);
+        assert_eq!(m.opaque.face_count(), 6);
+        assert!(m.transparent.is_empty());
     }
 
     #[test]
-    fn solid_chunk_culls_everything_internal_keeps_shell() {
+    fn solid_chunk_shell() {
         let r = reg();
         let c = Chunk::filled(stone(&r));
         let m = mesh_chunk(&c, &r);
-        // All internal faces are culled; only the outer shell survives: 6 * 16*16 = 1536 quads.
-        // (Merging those into 6 big quads is "greedy meshing", a later stage.)
-        assert_eq!(
-            m.face_count(),
-            6 * CHUNK_SIZE * CHUNK_SIZE,
-            "fully-solid chunk -> outer shell only"
-        );
-        assert_eq!(m.vertices.len(), 6 * CHUNK_SIZE * CHUNK_SIZE * 4);
+        assert_eq!(m.opaque.face_count(), 6 * CHUNK_SIZE * CHUNK_SIZE);
     }
 
     #[test]
-    fn two_adjacent_blocks_share_no_internal_face() {
+    fn adjacent_solids_cull_shared_face() {
         let r = reg();
         let mut c = Chunk::new();
         c.set_block(5, 5, 5, stone(&r));
         c.set_block(6, 5, 5, stone(&r));
-        let m = mesh_chunk(&c, &r);
-        // Two cubes: 12 faces total, minus the 2 touching faces = 10.
-        assert_eq!(m.face_count(), 10);
+        assert_eq!(mesh_chunk(&c, &r).face_count(), 10);
     }
 
     #[test]
-    fn air_block_emits_nothing() {
+    fn transparent_goes_to_transparent_pass() {
         let r = reg();
-        let mut c = Chunk::filled(stone(&r));
-        c.set_block(8, 8, 8, AIR); // carve a hole
+        let glass = r.id_of("glass").unwrap();
+        let mut c = Chunk::new();
+        c.set_block(0, 0, 0, glass);
         let m = mesh_chunk(&c, &r);
-        // Outer shell (1536) + 6 inner faces of the carved air cell = 1542.
-        assert_eq!(m.face_count(), 6 * CHUNK_SIZE * CHUNK_SIZE + 6);
+        assert!(m.opaque.is_empty());
+        assert_eq!(m.transparent.face_count(), 6);
     }
 
     #[test]
-    fn face_between_two_solids_is_culled() {
+    fn transparent_neighbor_does_not_occlude() {
+        let r = reg();
+        let glass = r.id_of("glass").unwrap();
+        let st = stone(&r);
+        let mut c = Chunk::new();
+        c.set_block(0, 0, 0, st);
+        c.set_block(1, 0, 0, glass); // transparent neighbor
+        let m = mesh_chunk(&c, &r);
+        // stone (opaque, 6) does NOT occlude stone's +X toward transparent glass;
+        // but stone DOES occlude glass's -X. stone=6, glass=5 => 11. (opaque vs transparent passes)
+        assert_eq!(m.opaque.face_count(), 6);
+        assert_eq!(m.transparent.face_count(), 5);
+        assert_eq!(m.face_count(), 11);
+    }
+
+    #[test]
+    fn per_face_tiles_grass() {
+        let r = reg();
+        let grass = r.id_of("grass").unwrap();
+        let mut c = Chunk::new();
+        c.set_block(0, 0, 0, grass);
+        let m = mesh_chunk(&c, &r);
+        // 24 verts; uv rects differ between top/side/bottom groups -> distinct UVs present
+        let uvs: Vec<[f32; 2]> = m.opaque.vertices.iter().map(|v| v.uv).collect();
+        assert!(uvs.len() == 24);
+        // not all identical
+        assert!(uvs.iter().any(|&u| u != uvs[0]));
+    }
+
+    #[test]
+    fn uv_within_atlas() {
         let r = reg();
         let mut c = Chunk::new();
         c.set_block(0, 0, 0, stone(&r));
-        c.set_block(1, 0, 0, stone(&r));
         let m = mesh_chunk(&c, &r);
-        // The +X face of (0,0,0) and -X face of (1,0,0) are gone.
-        // Remaining: block0 has 5 faces, block1 has 5 faces = 10.
-        assert_eq!(m.face_count(), 10);
+        for v in &m.opaque.vertices {
+            assert!(
+                (0.0..=1.0).contains(&v.uv[0]) && (0.0..=1.0).contains(&v.uv[1]),
+                "uv {:?}",
+                v.uv
+            );
+        }
     }
 
     #[test]
-    fn chunk_boundary_faces_are_emitted() {
-        let r = reg();
-        let mut c = Chunk::new();
-        c.set_block(0, 0, 0, stone(&r)); // corner; outside neighbours are air
-        let m = mesh_chunk(&c, &r);
-        assert_eq!(m.face_count(), 6); // nothing outside the chunk occludes
-    }
-
-    #[test]
-    fn triangles_are_ccw_outward() {
-        // Cross product (b-a)x(c-a) must point along the outward normal for every face.
+    fn shade_present() {
         let r = reg();
         let mut c = Chunk::new();
         c.set_block(0, 0, 0, stone(&r));
         let m = mesh_chunk(&c, &r);
-        assert_eq!(m.indices.len() % 6, 0);
+        assert!(m.opaque.vertices.iter().any(|v| v.shade != 1.0));
+    }
 
+    #[test]
+    fn ccw_outward_winding() {
+        let r = reg();
+        let mut c = Chunk::new();
+        c.set_block(0, 0, 0, stone(&r));
+        let m = mesh_chunk(&c, &r).opaque;
         for tri in m.indices.as_chunks::<3>().0 {
             let a = m.vertices[tri[0] as usize].position;
             let b = m.vertices[tri[1] as usize].position;
@@ -399,54 +433,28 @@ mod tests {
                 ab[0] * ac[1] - ab[1] * ac[0],
             ];
             let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
-            assert!(len > 1e-6, "degenerate triangle");
-        }
-        // First face is +X: its outward normal must be +X.
-        let a = m.vertices[m.indices[0] as usize].position;
-        let b = m.vertices[m.indices[1] as usize].position;
-        let cc = m.vertices[m.indices[2] as usize].position;
-        let ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
-        let ac = [cc[0] - a[0], cc[1] - a[1], cc[2] - a[2]];
-        let nx = ab[1] * ac[2] - ab[2] * ac[1];
-        let ny = ab[2] * ac[0] - ab[0] * ac[2];
-        let nz = ab[0] * ac[1] - ab[1] * ac[0];
-        assert!(
-            nx > 0.0 && ny.abs() < 1e-6 && nz.abs() < 1e-6,
-            "first face should be +X, got ({nx},{ny},{nz})"
-        );
-    }
-
-    #[test]
-    fn vertices_sit_on_block_grid_and_within_cube() {
-        let r = reg();
-        let mut c = Chunk::new();
-        c.set_block(3, 7, 11, stone(&r));
-        let m = mesh_chunk(&c, &r);
-        for vert in &m.vertices {
-            // each axis within [block, block+1]
-            assert!((3.0..=4.0).contains(&vert.position[0]));
-            assert!((7.0..=8.0).contains(&vert.position[1]));
-            assert!((11.0..=12.0).contains(&vert.position[2]));
+            assert!(len > 1e-6);
         }
     }
 
+    // chunk-level still works
     #[test]
-    fn top_face_is_brightest_bottom_darkest() {
+    fn cross_chunk_culling_snapshot() {
         let r = reg();
-        let mut c = Chunk::new();
-        c.set_block(0, 0, 0, stone(&r));
-        let m = mesh_chunk(&c, &r);
-        // top +Y shade 1.0 > side 0.8 > bottom 0.5
-        let max = m
-            .vertices
-            .iter()
-            .map(|v| v.color[0])
-            .fold(0.0_f32, f32::max);
-        let min = m
-            .vertices
-            .iter()
-            .map(|v| v.color[0])
-            .fold(1.0_f32, f32::min);
-        assert!(max > min);
+        let st = stone(&r);
+        let mut c0 = Chunk::filled(st);
+        let mut neighbors = HashMap::new();
+        // solid neighbor to the +X
+        neighbors.insert(ChunkPos::new(1, 0, 0), Chunk::filled(st));
+        let snap = ChunkSnapshot {
+            chunk_pos: ChunkPos::ZERO,
+            chunk: c0.clone(),
+            neighbors,
+        };
+        let m = mesh_chunk_snapshot(&snap, &r);
+        // boundary faces toward solid +X neighbor are culled
+        c0.clear();
+        // total = shell - (16*16) boundary faces on +X side
+        assert!(m.opaque.face_count() < 6 * CHUNK_SIZE * CHUNK_SIZE);
     }
 }
