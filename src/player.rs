@@ -169,8 +169,9 @@ impl Player {
         false
     }
 
-    /// Is the player's footprint at `p` **fully supported** — every cell under it has solid
-    /// ground directly below? (Used for sneaking edge-safety.)
+    /// Is there solid ground directly below **any** part of the player's footprint at `p`?
+    /// (Used for sneaking edge-safety: block a move that would leave you completely
+    /// unsupported, but allow moving inward on an edge.)
     fn ground_below(&self, p: Vec3, is_solid: &IsSolid) -> bool {
         let half = self.width * 0.5;
         let below_y = (p.y - EPSILON).floor() as i32; // cell player rests on top of
@@ -180,12 +181,12 @@ impl Player {
         let z1 = ((p.z + half).ceil() as i32) - 1;
         for bz in z0..=z1 {
             for bx in x0..=x1 {
-                if !is_solid(BlockPos::new(bx, below_y, bz)) {
-                    return false; // an unsupported corner -> would step off
+                if is_solid(BlockPos::new(bx, below_y, bz)) {
+                    return true;
                 }
             }
         }
-        true
+        false
     }
 
     /// Frame-rate-independent update. `dt` seconds. `is_solid` queries world voxels.
@@ -675,11 +676,54 @@ mod tests {
         }
         assert!(p.on_ground, "sneaking should keep us on the block");
         assert!(
-            p.position.x + PLAYER_WIDTH * 0.5 <= 1.0 + 1e-3,
-            "walked off ledge: {}",
-            p.position.x
+            p.position.y >= -0.1,
+            "sneaking should not fall off; y={}",
+            p.position.y
         );
         assert!(p.position.x >= start_x - 1e-3);
+    }
+
+    #[test]
+    fn sneaking_at_edge_can_move_inward() {
+        // a 1x1 block; sneak to its edge, then sneak back toward center
+        let platform = |p: BlockPos| p.y < 0 && p.x == 0 && p.z == 0;
+        let mut p = Player::new(Vec3::new(0.5, 0.0, 0.5));
+        for _ in 0..30 {
+            p.update(1.0 / 60.0, &Input::default(), &platform);
+        }
+        // sneak right to the edge (blocked from falling off)
+        for _ in 0..120 {
+            p.update(
+                1.0 / 60.0,
+                &Input {
+                    right: true,
+                    sneak: true,
+                    ..Default::default()
+                },
+                &platform,
+            );
+        }
+        assert!(p.on_ground, "should still be on the block at the edge");
+        let x_edge = p.position.x;
+        // sneak LEFT inward — must be allowed
+        for _ in 0..10 {
+            p.update(
+                1.0 / 60.0,
+                &Input {
+                    left: true,
+                    sneak: true,
+                    ..Default::default()
+                },
+                &platform,
+            );
+        }
+        assert!(
+            p.position.x < x_edge,
+            "sneaking inward at edge should move; {} vs {}",
+            p.position.x,
+            x_edge
+        );
+        assert!(p.on_ground, "still supported moving inward");
     }
 
     #[test]
