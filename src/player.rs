@@ -189,6 +189,11 @@ impl Player {
         true
     }
 
+    /// Does the player's AABB currently overlap `cell` (world-space block cell)?
+    pub fn occupies(&self, cell: BlockPos) -> bool {
+        self.collides_at(self.position, &|p| p == cell)
+    }
+
     /// Frame-rate-independent update. `dt` seconds. `is_solid` queries world voxels.
     pub fn update(&mut self, dt: f32, input: &Input, is_solid: &IsSolid) {
         if dt <= 0.0 {
@@ -595,6 +600,16 @@ mod tests {
     fn eye_is_above_feet() {
         let p = Player::new(Vec3::new(1.0, 2.0, 3.0));
         assert_eq!(p.eye(), Vec3::new(1.0, 2.0 + EYE_HEIGHT, 3.0));
+    }
+
+    #[test]
+    fn occupies_cell_under_or_in_player() {
+        // player at (0.5, 0, 0.5) width .6 height 1.8 -> overlaps cells x=0,z=0, y=0,1
+        let p = Player::new(Vec3::new(0.5, 0.0, 0.5));
+        assert!(p.occupies(BlockPos::new(0, 0, 0)));
+        assert!(p.occupies(BlockPos::new(0, 1, 0))); // head
+        assert!(!p.occupies(BlockPos::new(0, -1, 0))); // below feet
+        assert!(!p.occupies(BlockPos::new(2, 0, 0))); // away
     }
 
     #[test]

@@ -6,7 +6,9 @@
 #![forbid(unsafe_code)]
 
 pub mod camera;
+pub mod hotbar;
 pub mod mesh;
 pub mod player;
+pub mod raycast;
 pub mod world;
 pub mod worldgen;

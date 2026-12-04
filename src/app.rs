@@ -10,13 +10,17 @@ use std::time::Instant;
 
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
-use winit::event::{DeviceEvent, DeviceId, ElementState, WindowEvent};
+use winit::event::{
+    DeviceEvent, DeviceId, ElementState, MouseButton, MouseScrollDelta, WindowEvent,
+};
 use winit::event_loop::ActiveEventLoop;
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, Window, WindowId};
 
+use rustcraft::hotbar::Hotbar;
 use rustcraft::player::{Input, Player};
-use rustcraft::world::{BlockPos, BlockRegistry, ChunkManager};
+use rustcraft::raycast::raycast;
+use rustcraft::world::{AIR, BlockPos, BlockRegistry, ChunkManager};
 
 use crate::renderer::Renderer;
 
@@ -31,6 +35,8 @@ pub const RENDER_DISTANCE: i32 = 4;
 
 /// Clamp frame `dt` to avoid huge steps after a stall.
 const MAX_DT: f32 = 0.1;
+/// Block reach distance (raycast range), blocks.
+const REACH: f32 = 5.0;
 
 pub struct App {
     renderer: Option<Renderer>,
@@ -39,6 +45,7 @@ pub struct App {
     keys: HashSet<KeyCode>,
     last_frame: Instant,
     cursor_grabbed: bool,
+    hotbar: Hotbar,
 }
 
 impl Default for App {
@@ -50,6 +57,7 @@ impl Default for App {
             keys: HashSet::new(),
             last_frame: Instant::now(),
             cursor_grabbed: false,
+            hotbar: Hotbar::new(vec![AIR]),
         }
     }
 }
@@ -72,6 +80,7 @@ impl ApplicationHandler for App {
         match pollster::block_on(Renderer::new(event_loop, Arc::clone(&window))) {
             Ok(renderer) => {
                 let registry = BlockRegistry::with_defaults();
+                self.hotbar = Hotbar::from_registry(&registry);
                 let manager = ChunkManager::new(registry, WORLD_SEED, RENDER_DISTANCE);
 
                 // Spawn the player standing on the generated terrain.
@@ -113,6 +122,23 @@ impl ApplicationHandler for App {
                             self.keys.remove(&code);
                         }
                     }
+                }
+            }
+            // block interaction
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button,
+                ..
+            } => {
+                self.on_click(button);
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let scroll = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => y,
+                    MouseScrollDelta::PixelDelta(p) => p.y as f32 / 40.0,
+                };
+                if scroll != 0.0 {
+                    self.hotbar.scroll(-scroll.signum() as i32);
                 }
             }
             _ => {}
@@ -189,9 +215,57 @@ impl App {
     }
 
     fn on_key_press(&mut self, code: KeyCode) {
+        // number keys 1-9 select hotbar slots
+        let digit = match code {
+            KeyCode::Digit1 => Some(0),
+            KeyCode::Digit2 => Some(1),
+            KeyCode::Digit3 => Some(2),
+            KeyCode::Digit4 => Some(3),
+            KeyCode::Digit5 => Some(4),
+            KeyCode::Digit6 => Some(5),
+            KeyCode::Digit7 => Some(6),
+            KeyCode::Digit8 => Some(7),
+            KeyCode::Digit9 => Some(8),
+            _ => None,
+        };
+        if let Some(index) = digit {
+            self.hotbar.select(index);
+        }
+
         match code {
             KeyCode::KeyF => self.player.toggle_fly(),
             KeyCode::Escape => self.set_cursor_grab(!self.cursor_grabbed),
+            _ => {}
+        }
+    }
+
+    /// Left-click break, right-click place aimed block.
+    fn on_click(&mut self, button: MouseButton) {
+        let Some(chunks) = self.chunks.as_mut() else {
+            return;
+        };
+
+        let eye = self.player.eye();
+        let dir = self.player.forward();
+        let hit = {
+            let registry = chunks.registry();
+            let world = chunks.world();
+            raycast(eye, dir, REACH, |p| registry.is_solid(world.get_block(p)))
+        };
+        let Some(hit) = hit else { return };
+
+        match button {
+            MouseButton::Left => {
+                chunks.set_block(hit.block_pos, AIR);
+            }
+            MouseButton::Right => {
+                let place = hit.prev_pos;
+                let block = self.hotbar.selected_block();
+                // don't place air, don't place inside the player
+                if block != AIR && !self.player.occupies(place) {
+                    chunks.set_block(place, block);
+                }
+            }
             _ => {}
         }
     }

@@ -49,5 +49,6 @@ If you use the **`x86_64-pc-windows-gnu`** toolchain instead, `dlltool` needs a 
 - **Stage 3:** render one chunk ✅
 - **Stage 4:** streaming procedural world ✅
 - **Stage 5:** first-person player ✅
+- **Stage 6:** block interaction (break/place, raycast, hotbar) ✅
 
 
