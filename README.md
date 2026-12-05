@@ -54,5 +54,6 @@ If you use the **`x86_64-pc-windows-gnu`** toolchain instead, `dlltool` needs a 
 - **Stage 8:** world persistence (versioned, atomic, seed) ✅
 - **Stage 9:** lighting & atmosphere (AO, sunlight, smooth, sky, fog, day/night) ✅
 - **Stage 10:** inventory & crafting ✅
+- **Stage 11:** survival basics (health, hunger, damage, drops, respawn) ✅
 
 

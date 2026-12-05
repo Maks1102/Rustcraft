@@ -22,6 +22,7 @@ use rustcraft::hotbar::Hotbar;
 use rustcraft::inventory::{Inventory, InventoryScreen};
 use rustcraft::player::{Input, Player};
 use rustcraft::raycast::raycast;
+use rustcraft::survival::Survival;
 use rustcraft::world::{AIR, BlockPos, BlockRegistry, ChunkManager};
 
 use crate::renderer::{Renderer, UiVertex};
@@ -53,6 +54,10 @@ pub struct App {
     cursor_grabbed: bool,
     hotbar: Hotbar,
     day_night: bool,
+    /// Stage 11 survival.
+    survival: Survival,
+    /// highest y while airborne, for fall damage.
+    fall_peak: Option<f32>,
     /// Stage 10 inventory + screen.
     inventory: Inventory,
     screen: InventoryScreen,
@@ -73,6 +78,8 @@ impl Default for App {
             cursor_grabbed: false,
             hotbar: Hotbar::new(vec![AIR]),
             day_night: false,
+            survival: Survival::default(),
+            fall_peak: None,
             inventory: Inventory::new(36),
             screen: InventoryScreen::default(),
             crafting: CraftingGrid::new(2),
@@ -124,7 +131,9 @@ impl ApplicationHandler for App {
                 // Spawn the player standing on the generated terrain.
                 let seed = manager.seed();
                 let ground = rustcraft::worldgen::terrain_height(0, 0, seed) as f32;
-                self.player = Player::new(glam::Vec3::new(0.5, ground + 2.0, 0.5));
+                let spawn = glam::Vec3::new(0.5, ground + 2.0, 0.5);
+                self.player = Player::new(spawn);
+                self.survival = Survival::new(spawn);
 
                 self.chunks = Some(manager);
                 self.renderer = Some(renderer);
@@ -219,6 +228,29 @@ impl ApplicationHandler for App {
             // --- player update (collision + sneaking read the loaded world) ---
             let is_solid = |p: BlockPos| chunks.registry().is_solid(chunks.world().get_block(p));
             self.player.update(dt, &input, &is_solid);
+
+            // --- stage 11: fall damage + hunger/regen/starvation + respawn ---
+            if !self.player.flying {
+                if self.player.on_ground {
+                    if let Some(peak) = self.fall_peak.take() {
+                        let fall = peak - self.player.position.y;
+                        if fall > 0.0 {
+                            self.survival.apply_fall(fall);
+                        }
+                    }
+                } else {
+                    let y = self.player.position.y;
+                    self.fall_peak = Some(self.fall_peak.map_or(y, |p| p.max(y)));
+                }
+            }
+            self.survival.update(dt);
+            if self.survival.is_dead() {
+                // inline respawn (can't call &mut self method inside the borrow)
+                self.survival.respawn();
+                self.player.position = self.survival.spawn_pos();
+                self.player.velocity = glam::Vec3::ZERO;
+                self.fall_peak = None;
+            }
 
             // --- camera follows player ---
             let eye = self.player.eye();
@@ -324,6 +356,8 @@ impl App {
                 self.set_cursor_grab(!self.screen.open);
             }
             KeyCode::KeyC => self.craft(),
+            KeyCode::KeyR => self.respawn(),
+            KeyCode::KeyG => self.survival.eat(4.0), // eat (no food item yet)
             KeyCode::F5 => self.save(),
             KeyCode::F9 => self.load(),
             KeyCode::Escape => self.set_cursor_grab(!self.cursor_grabbed),
@@ -385,10 +419,12 @@ impl App {
 
         match button {
             MouseButton::Left => {
-                // break -> collect the block into inventory (stage 10)
+                // break -> drop (stage 11) -> collect into inventory (stage 10)
                 let broken = chunks.get_block(hit.block_pos);
-                if broken != AIR {
-                    self.inventory.add(broken, 1);
+                if broken != AIR
+                    && let Some(drop) = chunks.registry().drop_of(broken)
+                {
+                    self.inventory.add(drop, 1);
                 }
                 chunks.set_block(hit.block_pos, AIR);
             }
@@ -409,6 +445,14 @@ impl App {
 
     /// Build screen-space inventory UI (empty when closed).
     /// Craft one recipe from the crafting grid into inventory.
+    /// Respawn at spawn point.
+    fn respawn(&mut self) {
+        self.survival.respawn();
+        self.player.position = self.survival.spawn_pos();
+        self.player.velocity = glam::Vec3::ZERO;
+        self.fall_peak = None;
+    }
+
     fn craft(&mut self) {
         if let Some(recipe) = self.recipes.find_match(&self.crafting).cloned()
             && let Some(out) = self.crafting.craft(&recipe)
@@ -419,6 +463,26 @@ impl App {
 
     fn build_ui(&self) -> Vec<UiVertex> {
         let mut v = Vec::new();
+
+        // --- stage 11: health + hunger HUD (top-left) ---
+        let surv = &self.survival;
+        // health bar (red) + hunger bar (orange), each 20 -> width 0.4
+        v.extend(rect(
+            -0.98,
+            0.96,
+            0.4 * (surv.health / surv.max_health).clamp(0.0, 1.0),
+            0.02,
+            [0.85, 0.15, 0.15],
+        ));
+        v.extend(rect(-0.98, 0.93, 0.4, 0.02, [0.25, 0.1, 0.1])); // bg
+        v.extend(rect(
+            -0.98,
+            0.90,
+            0.4 * (surv.hunger / surv.max_hunger).clamp(0.0, 1.0),
+            0.02,
+            [0.9, 0.55, 0.1],
+        ));
+        v.extend(rect(-0.98, 0.875, 0.4, 0.02, [0.25, 0.15, 0.05])); // bg
 
         // --- always-visible hotbar (bottom centre, 9 slots, selected highlighted) ---
         let n = self.hotbar.len().min(9);

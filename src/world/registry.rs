@@ -39,6 +39,7 @@ impl BlockRegistry {
             replaceable,
             color,
             tiles,
+            drop: None,
         };
         use super::block::FaceTextures as FT;
         use crate::texture::tile;
@@ -156,6 +157,14 @@ impl BlockRegistry {
     }
 
     /// Is this id `AIR`? (Air is always id `0`.)
+    /// What breaking `id` drops. Air drops nothing; `None` override -> itself.
+    pub fn drop_of(&self, id: BlockId) -> Option<BlockId> {
+        if id == AIR {
+            return None;
+        }
+        self.get(id).and_then(|b| b.drop).or(Some(id))
+    }
+
     pub fn is_air(&self, id: BlockId) -> bool {
         id == AIR
     }

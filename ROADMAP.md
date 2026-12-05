@@ -68,7 +68,7 @@ assets/
 - [x] **Stage 9 — Lighting & atmosphere.** Per-vertex ambient occlusion, directional sunlight,
       smooth lighting, skybox/gradient, distance fog, optional day/night cycle.
 - [x] **Stage 10 — Inventory & crafting.** Item stacks, inventory screen, crafting recipes.
-- [ ] **Stage 11 — Survival basics.** Health, damage, hunger, block drops, respawn.
+- [x] **Stage 11 — Survival basics.** Health, damage, hunger, block drops, respawn.
 
 ### Phase D — Polish
 
