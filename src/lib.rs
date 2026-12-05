@@ -15,6 +15,7 @@ pub mod player;
 pub mod raycast;
 pub mod save;
 pub mod survival;
+pub mod text;
 pub mod texture;
 pub mod world;
 pub mod worldgen;
