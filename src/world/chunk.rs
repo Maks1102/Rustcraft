@@ -27,6 +27,13 @@ impl Chunk {
         }
     }
 
+    /// Build a chunk from a full `CHUNK_VOLUME` array of block ids (`LocalPos::index` order).
+    pub fn from_blocks(blocks: [BlockId; CHUNK_VOLUME]) -> Self {
+        Self {
+            blocks: Box::new(blocks),
+        }
+    }
+
     /// Read the block at local `(x, y, z)`, each in `0..CHUNK_SIZE`.
     ///
     /// # Panics

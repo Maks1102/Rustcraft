@@ -17,8 +17,12 @@ pub struct Vertex {
     pub position: [f32; 3],
     /// Atlas UV `[0,1]`.
     pub uv: [f32; 2],
-    /// Flat brightness multiplier `[0,1]`.
+    /// Flat per-face brightness `[0,1]`.
     pub shade: f32,
+    /// Unit face normal.
+    pub normal: [f32; 3],
+    /// Per-vertex ambient occlusion `[0,1]`.
+    pub ao: f32,
 }
 
 /// Triangle soup. `indices` are `u32`, triangle list, `CCW` front.
@@ -175,21 +179,64 @@ fn emit_face(
     fx: f32,
     fy: f32,
     fz: f32,
+    cell: BlockPos,
+    sample: &dyn Fn(BlockPos) -> bool,
 ) {
     let [u0, v0, u1, v1] = tile_uv(tile_for(registry, id, face.face_kind));
     let du = u1 - u0;
     let dv = v1 - v0;
     let base = out.vertices.len() as u32;
+
+    let n = face.normal_offset;
+    let normal = [n[0] as f32, n[1] as f32, n[2] as f32];
+    let (u, v, u_idx, v_idx) = tangents(n);
+    let front = cell.offset(n[0], n[1], n[2]); // cell in front of the face
+
     for (i, c) in face.corners.iter().enumerate() {
         let [cu, cv] = CORNER_UV[i];
+        // per-corner AO: side1/side2/diagonal around `front`
+        let su = if c[u_idx] > 0.5 { 1 } else { -1 };
+        let sv = if c[v_idx] > 0.5 { 1 } else { -1 };
+        let side1 = sample(front.offset(u[0] * su, u[1] * su, u[2] * su));
+        let side2 = sample(front.offset(v[0] * sv, v[1] * sv, v[2] * sv));
+        let diag = sample(front.offset(
+            u[0] * su + v[0] * sv,
+            u[1] * su + v[1] * sv,
+            u[2] * su + v[2] * sv,
+        ));
+        let ao = crate::lighting::ambient_occlusion(side1, side2, diag);
+
         out.vertices.push(Vertex {
             position: [fx + c[0], fy + c[1], fz + c[2]],
             uv: [u0 + cu * du, v0 + cv * dv],
             shade: face.shade,
+            normal,
+            ao,
         });
     }
     out.indices
         .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+}
+
+/// Two tangent unit axes + their indices for a face `normal`.
+fn tangents(normal: [i32; 3]) -> ([i32; 3], [i32; 3], usize, usize) {
+    let na = if normal[0] != 0 {
+        0
+    } else if normal[1] != 0 {
+        1
+    } else {
+        2
+    };
+    let idx = [0usize, 1, 2]
+        .into_iter()
+        .filter(|&i| i != na)
+        .collect::<Vec<_>>();
+    let (a, b) = (idx[0], idx[1]);
+    let mut u = [0; 3];
+    let mut v = [0; 3];
+    u[a] = 1;
+    v[b] = 1;
+    (u, v, a, b)
 }
 
 fn output_mut<'a>(
@@ -216,6 +263,15 @@ pub fn mesh_chunk(chunk: &Chunk, registry: &BlockRegistry) -> Mesh {
                     continue;
                 }
                 let (fx, fy, fz) = (x as f32, y as f32, z as f32);
+                let cell = BlockPos::new(x as i32, y as i32, z as i32);
+                // sampling for face culling + per-vertex AO; out-of-chunk = air
+                let sample = |p: BlockPos| -> bool {
+                    in_bounds(p.x, p.y, p.z, s)
+                        && occludes(
+                            registry,
+                            chunk.get_block(p.x as usize, p.y as usize, p.z as usize),
+                        )
+                };
                 for face in &FACES {
                     let nx = x as i32 + face.normal_offset[0];
                     let ny = y as i32 + face.normal_offset[1];
@@ -229,7 +285,7 @@ pub fn mesh_chunk(chunk: &Chunk, registry: &BlockRegistry) -> Mesh {
                         continue;
                     }
                     let out = output_mut(&mut mesh, registry, id);
-                    emit_face(out, registry, id, face, fx, fy, fz);
+                    emit_face(out, registry, id, face, fx, fy, fz, cell, &sample);
                 }
             }
         }
@@ -287,6 +343,8 @@ pub fn mesh_chunk_snapshot(snap: &ChunkSnapshot, registry: &BlockRegistry) -> Me
                 let wy = origin.y + y as i32;
                 let wz = origin.z + z as i32;
                 let (fx, fy, fz) = (wx as f32, wy as f32, wz as f32);
+                let cell = BlockPos::new(wx, wy, wz);
+                let sample = |p: BlockPos| -> bool { occludes(registry, sample_snapshot(snap, p)) };
                 for face in &FACES {
                     let np = BlockPos::new(
                         wx + face.normal_offset[0],
@@ -297,7 +355,7 @@ pub fn mesh_chunk_snapshot(snap: &ChunkSnapshot, registry: &BlockRegistry) -> Me
                         continue;
                     }
                     let out = output_mut(&mut mesh, registry, id);
-                    emit_face(out, registry, id, face, fx, fy, fz);
+                    emit_face(out, registry, id, face, fx, fy, fz, cell, &sample);
                 }
             }
         }

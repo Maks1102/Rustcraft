@@ -43,6 +43,8 @@ pub struct ChunkManager {
     seed: u64,
     radius: i32,
     loaded: HashSet<ChunkPos>,
+    /// chunks edited via `set_block`; not unloaded + saved by `save_modified`.
+    modified: HashSet<ChunkPos>,
     meshes: HashMap<ChunkPos, Mesh>,
     pending_mesh: HashSet<ChunkPos>,
     job_tx: Option<Sender<MeshJob>>,
@@ -73,6 +75,7 @@ impl ChunkManager {
             seed,
             radius: radius.max(0),
             loaded: HashSet::new(),
+            modified: HashSet::new(),
             meshes: HashMap::new(),
             pending_mesh: HashSet::new(),
             job_tx: Some(job_tx),
@@ -90,6 +93,11 @@ impl ChunkManager {
 
     pub fn registry(&self) -> &BlockRegistry {
         &self.registry
+    }
+
+    /// World seed.
+    pub fn seed(&self) -> u64 {
+        self.seed
     }
 
     pub fn meshes(&self) -> &HashMap<ChunkPos, Mesh> {
@@ -176,6 +184,10 @@ impl ChunkManager {
     }
 
     fn unload_chunk(&mut self, pos: ChunkPos) {
+        // keep edited chunks loaded (and persistable); only unload untouched generated ones
+        if self.modified.contains(&pos) {
+            return;
+        }
         self.loaded.remove(&pos);
         self.world.remove_chunk(pos);
         if self.meshes.remove(&pos).is_some() {
@@ -236,6 +248,7 @@ impl ChunkManager {
             return false;
         }
         let cp = pos.chunk_pos();
+        self.modified.insert(cp);
         self.schedule_mesh(cp);
         for (dx, dy, dz) in NEIGHBOR_OFFSETS {
             self.schedule_mesh(ChunkPos::new(cp.x + dx, cp.y + dy, cp.z + dz));
@@ -246,6 +259,44 @@ impl ChunkManager {
 
     pub fn get_block(&self, pos: BlockPos) -> BlockId {
         self.world.get_block(pos)
+    }
+
+    /// Chunks edited since load.
+    pub fn modified_chunks(&self) -> &HashSet<ChunkPos> {
+        &self.modified
+    }
+
+    /// Save **all** loaded chunks + seed (atomic, versioned). See [`crate::save`].
+    pub fn save_world(&self, path: impl AsRef<std::path::Path>) -> std::io::Result<()> {
+        crate::save::save_world(&self.world, self.seed, path)
+    }
+
+    /// Save **only edited** chunks + seed. Unmodified terrain regenerates from seed on load.
+    pub fn save_modified(&self, path: impl AsRef<std::path::Path>) -> std::io::Result<()> {
+        let mut world = crate::world::World::new();
+        for pos in &self.modified {
+            if let Some(chunk) = self.world.chunk(*pos) {
+                world.insert_chunk(*pos, chunk.clone());
+            }
+        }
+        crate::save::save_world(&world, self.seed, path)
+    }
+
+    /// Load a saved world (seed + chunks) into a fresh manager. Saved chunks override
+    /// generated ones; `update` won't regenerate loaded ones.
+    pub fn load_saved(
+        path: impl AsRef<std::path::Path>,
+        registry: BlockRegistry,
+        radius: i32,
+    ) -> std::io::Result<Self> {
+        let loaded = crate::save::load_world(path)?;
+        let mut mgr = Self::new(registry, loaded.seed, radius);
+        for (pos, chunk) in loaded.world.loaded_chunks() {
+            mgr.world.insert_chunk(pos, chunk.clone());
+            mgr.loaded.insert(pos);
+            mgr.modified.insert(pos); // remember to keep + re-save
+        }
+        Ok(mgr)
     }
 
     /// Block until no mesh jobs are pending. **Test/helper only**; don't call per frame.
@@ -367,5 +418,45 @@ mod tests {
         a.wait_for_meshes(Duration::from_secs(10));
         b.wait_for_meshes(Duration::from_secs(10));
         assert_eq!(a.meshes().len(), b.meshes().len());
+    }
+
+    #[test]
+    fn save_and_load_modified_roundtrip() {
+        let mut m = manager(1);
+        m.update(BlockPos::new(0, 0, 0));
+        m.wait_for_meshes(Duration::from_secs(10));
+        let stone = m.registry().id_of("stone").unwrap();
+        let target = BlockPos::new(1, 1, 1);
+        assert!(m.set_block(target, stone));
+        assert!(m.modified_chunks().contains(&ChunkPos::new(0, 0, 0)));
+
+        let path =
+            std::env::temp_dir().join(format!("rustcraft_stream_save_{}.dat", std::process::id()));
+        m.save_modified(&path).unwrap();
+
+        let mut m2 = ChunkManager::load_saved(&path, BlockRegistry::with_defaults(), 1).unwrap();
+        let _ = std::fs::remove_file(&path);
+        m2.update(target);
+        m2.wait_for_meshes(Duration::from_secs(10));
+        // saved edit survives; chunk not regenerated
+        assert_eq!(m2.get_block(target), stone);
+    }
+
+    #[test]
+    fn modified_chunk_is_not_unloaded() {
+        let mut m = manager(1);
+        m.update(BlockPos::new(0, 0, 0));
+        m.wait_for_meshes(Duration::from_secs(5));
+        let stone = m.registry().id_of("stone").unwrap();
+        let target = BlockPos::new(1, 1, 1);
+        m.set_block(target, stone);
+        // move far away -> streaming would normally unload chunk 0,0,0
+        m.update(BlockPos::new(10000, 0, 0));
+        m.wait_for_meshes(Duration::from_secs(5));
+        assert_eq!(
+            m.get_block(target),
+            stone,
+            "edited chunk must not be unloaded"
+        );
     }
 }

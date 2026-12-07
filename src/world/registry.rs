@@ -7,6 +7,7 @@ use super::block::{AIR, Block, BlockId};
 /// Owns all known block kinds. One per world; ids are indices into `blocks`.
 ///
 /// `AIR` (id `0`) is always registered first, so `id == AIR` iff it is air.
+#[derive(Clone)]
 pub struct BlockRegistry {
     blocks: Vec<Block>,
     by_name: HashMap<String, BlockId>,
@@ -38,6 +39,7 @@ impl BlockRegistry {
             replaceable,
             color,
             tiles,
+            drop: None,
         };
         use super::block::FaceTextures as FT;
         use crate::texture::tile;
@@ -155,6 +157,14 @@ impl BlockRegistry {
     }
 
     /// Is this id `AIR`? (Air is always id `0`.)
+    /// What breaking `id` drops. Air drops nothing; `None` override -> itself.
+    pub fn drop_of(&self, id: BlockId) -> Option<BlockId> {
+        if id == AIR {
+            return None;
+        }
+        self.get(id).and_then(|b| b.drop).or(Some(id))
+    }
+
     pub fn is_air(&self, id: BlockId) -> bool {
         id == AIR
     }

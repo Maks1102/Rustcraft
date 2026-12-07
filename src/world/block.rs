@@ -49,6 +49,8 @@ pub struct Block {
     pub opaque: bool,
     /// Can placing a block replace this one (without breaking it first)? Air/water/foliage.
     pub replaceable: bool,
+    /// What breaking this block drops. `None` = default (itself); air drops nothing.
+    pub drop: Option<BlockId>,
     /// Flat fallback colour (linear RGB), and basis for the procedural atlas tile.
     pub color: [f32; 3],
     /// Texture-atlas tile per face.
@@ -65,6 +67,7 @@ impl Block {
             replaceable: false,
             color: [0.62, 0.62, 0.62],
             tiles: FaceTextures::all(0),
+            drop: None,
         }
     }
 
@@ -77,6 +80,7 @@ impl Block {
             replaceable: true,
             color: [1.0, 1.0, 1.0],
             tiles: FaceTextures::all(0),
+            drop: None,
         }
     }
 

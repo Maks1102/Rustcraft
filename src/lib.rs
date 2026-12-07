@@ -6,10 +6,17 @@
 #![forbid(unsafe_code)]
 
 pub mod camera;
+pub mod crafting;
 pub mod hotbar;
+pub mod inventory;
+pub mod lighting;
 pub mod mesh;
 pub mod player;
 pub mod raycast;
+pub mod save;
+pub mod survival;
+pub mod text;
 pub mod texture;
+pub mod ui;
 pub mod world;
 pub mod worldgen;
