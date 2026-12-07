@@ -17,5 +17,6 @@ pub mod save;
 pub mod survival;
 pub mod text;
 pub mod texture;
+pub mod ui;
 pub mod world;
 pub mod worldgen;

@@ -236,15 +236,26 @@ impl RecipeBook {
     }
 
     /// A recipe book pre-loaded from a [`crate::world::BlockRegistry`].
-    /// Adds simple recipes for blocks that exist. (Add custom ones with `add`.)
+    /// Adds simple recipes using the default blocks. (Add custom ones with `add`.)
     pub fn for_registry(registry: &crate::world::BlockRegistry) -> Self {
         let mut b = Self::new();
         let id = |n: &str| registry.id_of(n);
-        // examples; only add if ids exist
-        if let (Some(stone),) = (id("stone"),) {
-            // 4 stone -> nothing meaningful; placeholder recipes need output blocks.
-            // Keep a trivial stone->stone shapeless to prove wiring.
-            b.add(Recipe::shapeless(vec![stone, stone], stone, 2));
+
+        // 2×2 sand -> glass.
+        if let (Some(sand), Some(glass)) = (id("sand"), id("glass")) {
+            b.add(Recipe::shaped(2, 2, vec![Some(sand); 4], glass, 1));
+        }
+        // 2 dirt + 2 gravel -> stone.
+        if let (Some(dirt), Some(gravel), Some(stone)) = (id("dirt"), id("gravel"), id("stone")) {
+            b.add(Recipe::shapeless(
+                vec![dirt, dirt, gravel, gravel],
+                stone,
+                1,
+            ));
+        }
+        // dirt + leaves -> grass.
+        if let (Some(dirt), Some(leaves), Some(grass)) = (id("dirt"), id("leaves"), id("grass")) {
+            b.add(Recipe::shapeless(vec![dirt, leaves], grass, 1));
         }
         b
     }
@@ -376,5 +387,26 @@ mod tests {
     fn empty_grid_no_match() {
         let recipe = Recipe::shapeless(vec![A], B, 1);
         assert!(!CraftingGrid::new(2).matches(&recipe));
+    }
+
+    #[test]
+    fn registry_recipes_are_craftable() {
+        use crate::world::BlockRegistry;
+        let r = BlockRegistry::with_defaults();
+        let book = RecipeBook::for_registry(&r);
+        assert!(!book.is_empty());
+
+        let sand = r.id_of("sand").unwrap();
+        let glass = r.id_of("glass").unwrap();
+        let mut g = CraftingGrid::new(2);
+        for x in 0..2 {
+            for y in 0..2 {
+                g.set(x, y, Some(sand));
+            }
+        }
+        assert_eq!(
+            book.find_match(&g).map(|recipe| recipe.result()),
+            Some(ItemStack::one(glass))
+        );
     }
 }

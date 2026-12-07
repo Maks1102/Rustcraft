@@ -45,6 +45,8 @@ pub struct Renderer {
     ui_buffer: wgpu::Buffer,
     ui_verts: Vec<UiVertex>,
     atlas_bind_group: wgpu::BindGroup,
+    /// Separate atlas binding for the UI pipeline (wgpu 30 layouts are pipeline-exclusive).
+    ui_atlas_bind_group: wgpu::BindGroup,
     /// day/night clock `[0,1)`.
     time_of_day: f32,
     camera: Camera,
@@ -199,8 +201,9 @@ impl Renderer {
             }],
         });
 
-        // minimal screen-space UI pipeline
-        let ui_pipeline = create_ui_pipeline(&device, color_format);
+        // screen-space UI pipeline (samples the same atlas for block icons)
+        let ui_atlas_layout = create_ui_atlas_layout(&device);
+        let ui_pipeline = create_ui_pipeline(&device, color_format, &ui_atlas_layout);
 
         // procedural texture atlas
         let registry = rustcraft::world::BlockRegistry::with_defaults();
@@ -211,6 +214,7 @@ impl Renderer {
             &atlas,
             opaque_pipeline.get_bind_group_layout(1),
         );
+        let ui_atlas_bind_group = create_atlas_bind_group(&device, &queue, &atlas, ui_atlas_layout);
 
         let depth_view = create_depth_view(&device, width, height);
         let ui_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -236,6 +240,7 @@ impl Renderer {
             ui_buffer,
             ui_verts: Vec::new(),
             atlas_bind_group,
+            ui_atlas_bind_group,
             camera,
             depth_view,
             time_of_day: 0.5, // noon; day/night optional
@@ -408,9 +413,11 @@ impl Renderer {
                 draw_parts(&mut pass, &mesh.transparent);
             }
 
-            // ---- screen-space UI (inventory screen, etc.) ----
+            // ---- screen-space UI (hotbar, inventory screen, etc.) ----
             if !self.ui_verts.is_empty() {
                 pass.set_pipeline(&self.ui_pipeline);
+                // UI binds its own atlas layout at group 0 (textured item icons).
+                pass.set_bind_group(0, &self.ui_atlas_bind_group, &[]);
                 pass.set_vertex_buffer(0, self.ui_buffer.slice(..));
                 pass.draw(0..self.ui_verts.len() as u32, 0..1);
             }
@@ -425,6 +432,12 @@ impl Renderer {
 pub struct UiVertex {
     pub pos: [f32; 2],
     pub color: [f32; 3],
+    /// Atlas UV (`[0,0]` for solid quads).
+    pub uv: [f32; 2],
+    /// `0.0` = solid colour, `1.0` = sample the atlas.
+    pub tex: f32,
+    /// Premultiplied-style source alpha used by the UI blend state.
+    pub alpha: f32,
 }
 
 impl Renderer {
@@ -516,9 +529,36 @@ impl LightUniform {
     }
 }
 
+/// Atlas layout for the UI pipeline. Must be created independently: wgpu 30 bind-group layouts
+/// obtained from a pipeline are exclusive to that pipeline.
+fn create_ui_atlas_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("ui-atlas-layout"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+        ],
+    })
+}
+
 fn create_ui_pipeline(
     device: &wgpu::Device,
     color_format: wgpu::TextureFormat,
+    atlas_layout: &wgpu::BindGroupLayout,
 ) -> wgpu::RenderPipeline {
     let shader = device.create_shader_module(wgpu::include_wgsl!("ui.wgsl"));
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -526,7 +566,7 @@ fn create_ui_pipeline(
         layout: Some(
             &device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("ui-pl"),
-                bind_group_layouts: &[],
+                bind_group_layouts: &[Some(atlas_layout)],
                 immediate_size: 0,
             }),
         ),
@@ -547,6 +587,21 @@ fn create_ui_pipeline(
                         offset: 8,
                         shader_location: 1,
                         format: wgpu::VertexFormat::Float32x3,
+                    },
+                    wgpu::VertexAttribute {
+                        offset: 20,
+                        shader_location: 2,
+                        format: wgpu::VertexFormat::Float32x2,
+                    },
+                    wgpu::VertexAttribute {
+                        offset: 28,
+                        shader_location: 3,
+                        format: wgpu::VertexFormat::Float32,
+                    },
+                    wgpu::VertexAttribute {
+                        offset: 32,
+                        shader_location: 4,
+                        format: wgpu::VertexFormat::Float32,
                     },
                 ],
             })],
@@ -990,7 +1045,12 @@ mod tests {
 
             let (w, h) = (32u32, 32u32);
             let format = wgpu::TextureFormat::Rgba8Unorm;
-            let pipeline = create_ui_pipeline(&device, format);
+            // UI samples the atlas through its own (pipeline-exclusive) layout.
+            let atlas_layout = create_ui_atlas_layout(&device);
+            let pipeline = create_ui_pipeline(&device, format, &atlas_layout);
+            let registry = rustcraft::world::BlockRegistry::with_defaults();
+            let atlas = rustcraft::texture::build_atlas(&registry);
+            let atlas_bg = create_atlas_bind_group(&device, &queue, &atlas, atlas_layout);
 
             let color = device.create_texture(&wgpu::TextureDescriptor {
                 label: None,
@@ -1014,14 +1074,23 @@ mod tests {
                 UiVertex {
                     pos: [-0.5, -0.5],
                     color: [1.0, 0.0, 0.0],
+                    uv: [0.0, 0.0],
+                    tex: 0.0,
+                    alpha: 1.0,
                 },
                 UiVertex {
                     pos: [0.5, -0.5],
                     color: [0.0, 1.0, 0.0],
+                    uv: [0.0, 0.0],
+                    tex: 0.0,
+                    alpha: 1.0,
                 },
                 UiVertex {
                     pos: [0.0, 0.5],
                     color: [0.0, 0.0, 1.0],
+                    uv: [0.0, 0.0],
+                    tex: 0.0,
+                    alpha: 1.0,
                 },
             ];
             let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -1056,6 +1125,7 @@ mod tests {
                     ..Default::default()
                 });
                 pass.set_pipeline(&pipeline);
+                pass.set_bind_group(0, &atlas_bg, &[]);
                 pass.set_vertex_buffer(0, buf.slice(..));
                 pass.draw(0..3, 0..1);
             }

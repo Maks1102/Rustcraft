@@ -54,6 +54,9 @@ If you use the **`x86_64-pc-windows-gnu`** toolchain instead, `dlltool` needs a 
 - **Stage 8:** world persistence (versioned, atomic, seed) ✅
 - **Stage 9:** lighting & atmosphere (AO, sunlight, smooth, sky, fog, day/night) ✅
 - **Stage 10:** inventory & crafting ✅
+  - UI revision: Minecraft-like hotbar + inventory — textured isometric item icons, mouse
+    drag/drop (LMB whole stack, RMB half/one, Shift quick-move), 2×2 crafting with result slot,
+    aspect-correct pixel layout.
 - **Stage 11:** survival basics (health, hunger, damage, drops, respawn) ✅
 
 

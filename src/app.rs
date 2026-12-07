@@ -24,7 +24,9 @@ use rustcraft::player::{Input, Player};
 use rustcraft::raycast::raycast;
 use rustcraft::survival::Survival;
 use rustcraft::text;
-use rustcraft::world::{AIR, BlockPos, BlockRegistry, ChunkManager};
+use rustcraft::texture;
+use rustcraft::ui::{self, Click, Rect, SlotId, UiLayout};
+use rustcraft::world::{AIR, BlockId, BlockPos, BlockRegistry, ChunkManager};
 
 use crate::renderer::{Renderer, UiVertex};
 
@@ -68,6 +70,10 @@ pub struct App {
     recipes: RecipeBook,
     /// A `block.color` lookup source; cloned registry for rendering + ids.
     registry: BlockRegistry,
+    /// Cursor position in physical pixels (top-left origin).
+    cursor_px: [f32; 2],
+    /// Window size in physical pixels, for UI layout/hit-testing.
+    screen_size: [f32; 2],
 }
 
 impl Default for App {
@@ -79,7 +85,7 @@ impl Default for App {
             keys: HashSet::new(),
             last_frame: Instant::now(),
             cursor_grabbed: false,
-            hotbar: Hotbar::new(vec![AIR]),
+            hotbar: Hotbar::new(),
             day_night: false,
             survival: Survival::default(),
             paused: false,
@@ -89,6 +95,8 @@ impl Default for App {
             crafting: CraftingGrid::new(2),
             recipes: RecipeBook::new(),
             registry: BlockRegistry::with_defaults(),
+            cursor_px: [0.0, 0.0],
+            screen_size: [INITIAL_WIDTH as f32, INITIAL_HEIGHT as f32],
         }
     }
 }
@@ -111,9 +119,11 @@ impl ApplicationHandler for App {
         match pollster::block_on(Renderer::new(event_loop, Arc::clone(&window))) {
             Ok(renderer) => {
                 let registry = BlockRegistry::with_defaults();
-                self.hotbar = Hotbar::from_registry(&registry);
                 self.registry = registry.clone();
+                let size = window.inner_size();
+                self.screen_size = [size.width.max(1) as f32, size.height.max(1) as f32];
                 self.recipes = RecipeBook::for_registry(&self.registry);
+                self.give_starter_kit();
 
                 // Stage 8: load saved world if present, else generate from seed.
                 let manager = if std::path::Path::new(SAVE_FILE).exists() {
@@ -157,9 +167,13 @@ impl ApplicationHandler for App {
                 event_loop.exit();
             }
             WindowEvent::Resized(size) => {
+                self.screen_size = [size.width.max(1) as f32, size.height.max(1) as f32];
                 if let Some(renderer) = self.renderer.as_mut() {
                     renderer.resize(size.width, size.height);
                 }
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                self.cursor_px = [position.x as f32, position.y as f32];
             }
             WindowEvent::RedrawRequested => {
                 if let Some(renderer) = self.renderer.as_mut() {
@@ -192,7 +206,7 @@ impl ApplicationHandler for App {
                     MouseScrollDelta::LineDelta(_, y) => y,
                     MouseScrollDelta::PixelDelta(p) => p.y as f32 / 40.0,
                 };
-                if scroll != 0.0 {
+                if scroll != 0.0 && !self.screen.open && !self.paused {
                     self.hotbar.scroll(-scroll.signum() as i32);
                 }
             }
@@ -229,14 +243,17 @@ impl ApplicationHandler for App {
             );
             chunks.update(viewer);
 
-            // --- player update (collision + sneaking read the loaded world); frozen when paused ---
+            // --- player update (collision + sneaking read the loaded world); frozen while a
+            // menu/screen is open ---
+            let ui_open = self.paused || self.screen.open;
             let is_solid = |p: BlockPos| chunks.registry().is_solid(chunks.world().get_block(p));
-            if !self.paused {
+            if !ui_open {
                 self.player.update(dt, &input, &is_solid);
             }
 
-            // --- stage 11: fall damage + hunger/regen/starvation + respawn (frozen when paused) ---
-            if !self.paused && !self.player.flying {
+            // --- stage 11: fall damage + hunger/regen/starvation + respawn (frozen when a
+            // screen is open) ---
+            if !ui_open && !self.player.flying {
                 if self.player.on_ground {
                     if let Some(peak) = self.fall_peak.take() {
                         let fall = peak - self.player.position.y;
@@ -249,7 +266,7 @@ impl ApplicationHandler for App {
                     self.fall_peak = Some(self.fall_peak.map_or(y, |p| p.max(y)));
                 }
             }
-            if !self.paused {
+            if !ui_open {
                 self.survival.update(dt);
             }
             if self.survival.is_dead() {
@@ -291,95 +308,252 @@ impl ApplicationHandler for App {
     }
 }
 
-/// Build screen-space UI vertices for the inventory screen (empty when closed).
-fn rect(x: f32, y: f32, w: f32, h: f32, color: [f32; 3]) -> [UiVertex; 6] {
-    let (x0, x1) = (x, x + w);
-    let (y0, y1) = (y, y + h);
-    [
-        UiVertex {
-            pos: [x0, y0],
-            color,
-        },
-        UiVertex {
-            pos: [x1, y0],
-            color,
-        },
-        UiVertex {
-            pos: [x1, y1],
-            color,
-        },
-        UiVertex {
-            pos: [x0, y0],
-            color,
-        },
-        UiVertex {
-            pos: [x1, y1],
-            color,
-        },
-        UiVertex {
-            pos: [x0, y1],
-            color,
-        },
-    ]
+// --- screen-space UI helpers (pixel coords -> NDC) ---
+
+/// One vertex from a pixel-space position (top-left origin).
+fn ui_vertex(
+    layout: &UiLayout,
+    x: f32,
+    y: f32,
+    color: [f32; 3],
+    alpha: f32,
+    uv: [f32; 2],
+    tex: f32,
+) -> UiVertex {
+    let w = layout.screen[0].max(1.0);
+    let h = layout.screen[1].max(1.0);
+    UiVertex {
+        pos: [x / w * 2.0 - 1.0, 1.0 - y / h * 2.0],
+        color,
+        uv,
+        tex,
+        alpha,
+    }
 }
 
-/// Push text as rects (3x5 bitmap font).
-fn push_text(v: &mut Vec<UiVertex>, s: &str, x: f32, y: f32, px: f32, color: [f32; 3]) {
+/// Emit a quad from four pixel-space corners (TL, TR, BR, BL).
+fn push_quad(
+    v: &mut Vec<UiVertex>,
+    layout: &UiLayout,
+    pts: [[f32; 2]; 4],
+    uvs: [[f32; 2]; 4],
+    color: [f32; 3],
+    alpha: f32,
+    tex: f32,
+) {
+    let a = ui_vertex(layout, pts[0][0], pts[0][1], color, alpha, uvs[0], tex);
+    let b = ui_vertex(layout, pts[1][0], pts[1][1], color, alpha, uvs[1], tex);
+    let c = ui_vertex(layout, pts[2][0], pts[2][1], color, alpha, uvs[2], tex);
+    let d = ui_vertex(layout, pts[3][0], pts[3][1], color, alpha, uvs[3], tex);
+    v.extend_from_slice(&[a, b, c, a, c, d]);
+}
+
+/// Solid-colour rectangle.
+fn push_rect(v: &mut Vec<UiVertex>, layout: &UiLayout, r: Rect, color: [f32; 3], alpha: f32) {
+    let pts = [
+        [r.x, r.y],
+        [r.right(), r.y],
+        [r.right(), r.bottom()],
+        [r.x, r.bottom()],
+    ];
+    push_quad(v, layout, pts, [[0.0, 0.0]; 4], color, alpha, 0.0);
+}
+
+/// Push text as rects (3x5 bitmap font) at a pixel size.
+#[allow(clippy::too_many_arguments)]
+fn push_text_px(
+    v: &mut Vec<UiVertex>,
+    layout: &UiLayout,
+    s: &str,
+    x: f32,
+    y: f32,
+    px: f32,
+    color: [f32; 3],
+    alpha: f32,
+) {
     text::emit_text(s, x, y, px, color, &mut |rx, ry, rw, rh, rc| {
-        v.extend(rect(rx, ry, rw, rh, rc));
+        push_rect(v, layout, Rect::new(rx, ry, rw, rh), rc, alpha);
     });
 }
 
-/// Minecraft-style inset slot + item swatch + count. `stack = (block, count)`.
-fn draw_slot(
+/// Text with a 1-pixel-ish drop shadow.
+#[allow(clippy::too_many_arguments)]
+fn push_text_shadow(
     v: &mut Vec<UiVertex>,
-    registry: &BlockRegistry,
+    layout: &UiLayout,
+    s: &str,
     x: f32,
     y: f32,
-    size: f32,
-    stack: Option<(rustcraft::world::BlockId, u32)>,
-    selected: bool,
+    px: f32,
+    color: [f32; 3],
+    alpha: f32,
 ) {
-    let b = size * 0.10;
-    // border (white when selected = Minecraft selection), inset light-grey slot bg
-    let border = if selected {
-        [0.95, 0.95, 0.98]
-    } else {
-        [0.10, 0.10, 0.10]
-    };
-    v.extend(rect(x, y, size, size, border));
-    v.extend(rect(
-        x + b,
-        y + b,
-        size - 2.0 * b,
-        size - 2.0 * b,
-        [0.55, 0.55, 0.55],
-    ));
+    let off = (px * 0.18).max(0.5);
+    push_text_px(v, layout, s, x + off, y + off, px, [0.0, 0.0, 0.0], alpha);
+    push_text_px(v, layout, s, x, y, px, color, alpha);
+}
 
+/// Centre text horizontally around `cx`.
+#[allow(clippy::too_many_arguments)]
+fn push_text_centered(
+    v: &mut Vec<UiVertex>,
+    layout: &UiLayout,
+    s: &str,
+    cx: f32,
+    y: f32,
+    px: f32,
+    color: [f32; 3],
+    alpha: f32,
+) {
+    let w = text::text_width(s, px);
+    push_text_shadow(v, layout, s, cx - w * 0.5, y, px, color, alpha);
+}
+
+/// Minecraft-ish inset slot background.
+fn draw_slot_bg(v: &mut Vec<UiVertex>, layout: &UiLayout, r: Rect, selected: bool, hovered: bool) {
+    let border = if selected {
+        [0.98, 0.98, 1.0]
+    } else if hovered {
+        [0.82, 0.82, 0.88]
+    } else {
+        [0.08, 0.08, 0.10]
+    };
+    push_rect(v, layout, r, border, 1.0);
+
+    let b = (r.w * 0.07).max(1.0);
+    let bg = if hovered {
+        [0.46, 0.46, 0.50]
+    } else {
+        [0.31, 0.31, 0.34]
+    };
+    push_rect(v, layout, r.inset(b), bg, 1.0);
+    // soft inner bevel
+    let bevel = (r.w * 0.035).max(1.0);
+    push_rect(
+        v,
+        layout,
+        Rect::new(r.x + b, r.y + b, r.w - 2.0 * b, bevel),
+        [0.20, 0.20, 0.23],
+        0.65,
+    );
+}
+
+/// Draw a block as a textured isometric cube inside `r`.
+fn draw_block_icon(
+    v: &mut Vec<UiVertex>,
+    layout: &UiLayout,
+    registry: &BlockRegistry,
+    r: Rect,
+    block: BlockId,
+    alpha: f32,
+) {
+    let Some(b) = registry.get(block) else {
+        return;
+    };
+    let s = r.w.min(r.h);
+    let ix = r.x + (r.w - s) * 0.5 + s * 0.12;
+    let iy = r.y + (r.h - s) * 0.5 + s * 0.10;
+    let iw = s * 0.76;
+    let ih = s * 0.80;
+
+    let cx = ix + iw * 0.5;
+    let top = [cx, iy];
+    let right = [ix + iw, iy + ih * 0.25];
+    let mid = [cx, iy + ih * 0.50];
+    let left = [ix, iy + ih * 0.25];
+    let left_bottom = [ix, iy + ih * 0.75];
+    let bottom = [cx, iy + ih];
+    let right_bottom = [ix + iw, iy + ih * 0.75];
+
+    let top_tile = texture::tile_uv(b.tiles.top);
+    let side_tile = texture::tile_uv(b.tiles.side);
+    let map = |tile: [f32; 4], u: f32, w: f32| {
+        [
+            tile[0] + (tile[2] - tile[0]) * u,
+            tile[1] + (tile[3] - tile[1]) * w,
+        ]
+    };
+
+    // top face (rhombus)
+    push_quad(
+        v,
+        layout,
+        [top, right, mid, left],
+        [
+            map(top_tile, 0.5, 0.0),
+            map(top_tile, 1.0, 0.5),
+            map(top_tile, 0.5, 1.0),
+            map(top_tile, 0.0, 0.5),
+        ],
+        [1.0, 1.0, 1.0],
+        alpha,
+        1.0,
+    );
+    // left face
+    push_quad(
+        v,
+        layout,
+        [left, mid, bottom, left_bottom],
+        [
+            map(side_tile, 0.0, 0.0),
+            map(side_tile, 1.0, 0.0),
+            map(side_tile, 1.0, 1.0),
+            map(side_tile, 0.0, 1.0),
+        ],
+        [0.74, 0.74, 0.77],
+        alpha,
+        1.0,
+    );
+    // right face (darker)
+    push_quad(
+        v,
+        layout,
+        [mid, right, right_bottom, bottom],
+        [
+            map(side_tile, 0.0, 0.0),
+            map(side_tile, 1.0, 0.0),
+            map(side_tile, 1.0, 1.0),
+            map(side_tile, 0.0, 1.0),
+        ],
+        [0.52, 0.52, 0.57],
+        alpha,
+        1.0,
+    );
+}
+
+/// Stack count in the bottom-right of a slot (white with shadow).
+fn draw_count(v: &mut Vec<UiVertex>, layout: &UiLayout, r: Rect, count: u32) {
+    if count <= 1 {
+        return;
+    }
+    let txt = count.to_string();
+    let px = (r.w * 0.062).max(1.5);
+    let tw = text::text_width(&txt, px);
+    let x = r.right() - tw - px * 0.8;
+    let y = r.bottom() - px * 5.0 - px * 0.8;
+    let off = (px * 0.15).max(0.5);
+    push_text_px(v, layout, &txt, x + off, y + off, px, [0.0, 0.0, 0.0], 1.0);
+    push_text_px(v, layout, &txt, x, y, px, [1.0, 1.0, 1.0], 1.0);
+}
+
+/// Slot background + textured block icon + count.
+#[allow(clippy::too_many_arguments)]
+fn draw_stack(
+    v: &mut Vec<UiVertex>,
+    layout: &UiLayout,
+    registry: &BlockRegistry,
+    r: Rect,
+    stack: Option<(BlockId, u32)>,
+    selected: bool,
+    hovered: bool,
+    alpha: f32,
+) {
+    draw_slot_bg(v, layout, r, selected, hovered);
     if let Some((block, count)) = stack
         && block != AIR
     {
-        let color = registry
-            .get(block)
-            .map(|bl| bl.color)
-            .unwrap_or([1.0, 1.0, 1.0]);
-        let pad = size * 0.22;
-        v.extend(rect(
-            x + pad,
-            y + pad,
-            size - 2.0 * pad,
-            size - 2.0 * pad,
-            color,
-        ));
-        // stack count, bottom-right, white + shadow
-        if count > 1 {
-            let txt = count.to_string();
-            let px = size * 0.10;
-            let tx = x + size - px * txt.len() as f32 * 4.0 - px;
-            let ty = y + size - px * 5.0 - px;
-            push_text(v, &txt, tx + px * 0.1, ty + px * 0.1, px, [0.0, 0.0, 0.0]);
-            push_text(v, &txt, tx, ty, px, [1.0, 1.0, 1.0]);
-        }
+        draw_block_icon(v, layout, registry, r, block, alpha);
+        draw_count(v, layout, r, count);
     }
 }
 
@@ -398,37 +572,78 @@ impl App {
     }
 
     fn on_key_press(&mut self, code: KeyCode) {
-        // number keys 1-9 select hotbar slots
-        let digit = match code {
-            KeyCode::Digit1 => Some(0),
-            KeyCode::Digit2 => Some(1),
-            KeyCode::Digit3 => Some(2),
-            KeyCode::Digit4 => Some(3),
-            KeyCode::Digit5 => Some(4),
-            KeyCode::Digit6 => Some(5),
-            KeyCode::Digit7 => Some(6),
-            KeyCode::Digit8 => Some(7),
-            KeyCode::Digit9 => Some(8),
-            _ => None,
-        };
-        if let Some(index) = digit {
-            self.hotbar.select(index);
+        // E toggles the inventory screen. Closing returns held/crafting items.
+        if code == KeyCode::KeyE {
+            // From the pause menu, E goes straight to the inventory.
+            self.paused = false;
+            self.screen.toggle();
+            if !self.screen.open {
+                ui::return_cursor(&mut self.inventory, &mut self.screen);
+                ui::return_crafting(&mut self.inventory, &mut self.crafting);
+            }
+            self.set_cursor_grab(!self.screen.open);
+            return;
+        }
+
+        // Esc closes the inventory first, otherwise toggles pause.
+        if code == KeyCode::Escape {
+            if self.screen.open {
+                self.screen.open = false;
+                ui::return_cursor(&mut self.inventory, &mut self.screen);
+                ui::return_crafting(&mut self.inventory, &mut self.crafting);
+                self.set_cursor_grab(true);
+            } else {
+                self.toggle_pause();
+            }
+            return;
+        }
+
+        if self.paused {
+            // Save/load are still available from the pause menu.
+            match code {
+                KeyCode::F5 => self.save(),
+                KeyCode::F9 => self.load(),
+                _ => {}
+            }
+            return;
+        }
+
+        // number keys 1-9 select hotbar slots while playing
+        if !self.screen.open {
+            let digit = match code {
+                KeyCode::Digit1 => Some(0),
+                KeyCode::Digit2 => Some(1),
+                KeyCode::Digit3 => Some(2),
+                KeyCode::Digit4 => Some(3),
+                KeyCode::Digit5 => Some(4),
+                KeyCode::Digit6 => Some(5),
+                KeyCode::Digit7 => Some(6),
+                KeyCode::Digit8 => Some(7),
+                KeyCode::Digit9 => Some(8),
+                _ => None,
+            };
+            if let Some(index) = digit {
+                self.hotbar.select(index);
+                return;
+            }
+        }
+
+        if self.screen.open {
+            // C is a shortcut for the result slot (clicking it works too).
+            if code == KeyCode::KeyC {
+                self.craft();
+            }
+            return;
         }
 
         match code {
             KeyCode::KeyF => self.player.toggle_fly(),
             KeyCode::KeyT => self.day_night = !self.day_night,
-            KeyCode::KeyE => {
-                self.screen.toggle();
-                // release the cursor while inventory is open
-                self.set_cursor_grab(!self.screen.open);
-            }
             KeyCode::KeyC => self.craft(),
             KeyCode::KeyR => self.respawn(),
             KeyCode::KeyG => self.survival.eat(4.0), // eat (no food item yet)
             KeyCode::F5 => self.save(),
             KeyCode::F9 => self.load(),
-            KeyCode::Escape => self.toggle_pause(),
             _ => {}
         }
     }
@@ -470,8 +685,16 @@ impl App {
         BlockPos::new(e.x.floor() as i32, e.y.floor() as i32, e.z.floor() as i32)
     }
 
-    /// Left-click break, right-click place aimed block.
+    /// Route a click to the inventory screen, or to the world when it is closed.
     fn on_click(&mut self, button: MouseButton) {
+        if self.paused {
+            return;
+        }
+        if self.screen.open {
+            self.inventory_click(button);
+            return;
+        }
+
         let Some(chunks) = self.chunks.as_mut() else {
             return;
         };
@@ -498,11 +721,15 @@ impl App {
             }
             MouseButton::Right => {
                 let place = hit.prev_pos;
-                let block = self.hotbar.selected_block();
-                // don't place air, don't place inside the player, and require an item in inventory
+                let slot = self.hotbar.selected_index();
+                let Some(stack) = self.inventory.get(slot) else {
+                    return;
+                };
+                let block = stack.block;
+                // don't place air, don't place inside the player, and consume the selected item
                 if block != AIR
                     && !self.player.occupies(place)
-                    && self.inventory.remove(block, 1) == 1
+                    && self.inventory.take_from(slot, 1).is_some()
                 {
                     chunks.set_block(place, block);
                 }
@@ -511,12 +738,56 @@ impl App {
         }
     }
 
-    /// Build screen-space inventory UI (empty when closed).
-    /// Craft one recipe from the crafting grid into inventory.
+    /// Handle a click while the inventory screen is open (pick up / place / craft).
+    fn inventory_click(&mut self, button: MouseButton) {
+        let layout = UiLayout::new(self.screen_size[0], self.screen_size[1]);
+        let Some(slot) = layout.hit_test(self.cursor_px) else {
+            return;
+        };
+        let click = match button {
+            MouseButton::Left => Click::Primary,
+            MouseButton::Right => Click::Secondary,
+            _ => return,
+        };
+        let shift =
+            self.keys.contains(&KeyCode::ShiftLeft) || self.keys.contains(&KeyCode::ShiftRight);
+        ui::click_slot(
+            &mut self.inventory,
+            &mut self.screen,
+            &mut self.crafting,
+            &self.recipes,
+            slot,
+            click,
+            shift,
+        );
+    }
+
     /// Toggle pause menu (Esc). Releases cursor when paused.
     fn toggle_pause(&mut self) {
         self.paused = !self.paused;
         self.set_cursor_grab(!self.paused && !self.screen.open);
+    }
+
+    /// A few blocks so the inventory-driven hotbar is immediately usable on a fresh launch.
+    /// (The inventory isn't persisted yet, so this runs every time.)
+    fn give_starter_kit(&mut self) {
+        if !self.inventory.is_empty() {
+            return;
+        }
+        const KIT: &[(&str, u8)] = &[
+            ("dirt", 32),
+            ("wood", 16),
+            ("stone", 16),
+            ("sand", 8),
+            ("gravel", 8),
+            ("leaves", 8),
+            ("glass", 4),
+        ];
+        for &(name, count) in KIT {
+            if let Some(id) = self.registry.id_of(name) {
+                self.inventory.add(id, count);
+            }
+        }
     }
 
     /// Respawn at spawn point.
@@ -537,164 +808,423 @@ impl App {
 
     fn build_ui(&self) -> Vec<UiVertex> {
         let mut v = Vec::new();
+        let layout = UiLayout::new(self.screen_size[0], self.screen_size[1]);
+        let s = layout.scale;
+        let sw = layout.screen[0];
+        let sh = layout.screen[1];
 
         // --- pause menu (Esc) ---
         if self.paused {
-            v.extend(rect(-1.0, -1.0, 2.0, 2.0, [0.0, 0.0, 0.0]));
-            let title = "PAUSED";
-            push_text(
+            push_rect(
                 &mut v,
-                title,
-                -text::text_width(title, 0.03) / 2.0,
-                0.5,
-                0.03,
-                [1.0, 1.0, 1.0],
+                &layout,
+                Rect::new(0.0, 0.0, sw, sh),
+                [0.0, 0.0, 0.0],
+                0.72,
             );
-            let mut line =
-                |s: &str, y: f32| push_text(&mut v, s, -0.7, y, 0.018, [0.85, 0.85, 0.9]);
-            line("ESC RESUME", 0.30);
-            line("E INVENTORY", 0.24);
-            line("WASD MOVE   MOUSE LOOK   SPACE JUMP", 0.16);
-            line("SHIFT SNEAK   CTRL SPRINT   F FLY", 0.10);
-            line("LMB BREAK   RMB PLACE   1-9 HOTBAR", 0.02);
-            line("C CRAFT   R RESPAWN   G EAT   T DAY-NIGHT", -0.06);
-            line("F5 SAVE   F9 LOAD", -0.14);
-            // a bit of game info
+            let panel = Rect::new(
+                (sw - 620.0 * s) * 0.5,
+                (sh - 430.0 * s) * 0.5,
+                620.0 * s,
+                430.0 * s,
+            );
+            push_rect(
+                &mut v,
+                &layout,
+                Rect::new(panel.x + 5.0 * s, panel.y + 5.0 * s, panel.w, panel.h),
+                [0.0, 0.0, 0.0],
+                0.45,
+            );
+            push_rect(&mut v, &layout, panel, [0.10, 0.10, 0.12], 1.0);
+            push_rect(
+                &mut v,
+                &layout,
+                panel.inset(2.0 * s),
+                [0.22, 0.22, 0.26],
+                1.0,
+            );
+            push_text_centered(
+                &mut v,
+                &layout,
+                "PAUSED",
+                sw * 0.5,
+                panel.y + 28.0 * s,
+                5.0 * s,
+                [1.0, 1.0, 1.0],
+                1.0,
+            );
+
+            let lines = [
+                "ESC RESUME",
+                "E INVENTORY",
+                "",
+                "WASD MOVE   MOUSE LOOK   SPACE JUMP",
+                "SHIFT SNEAK   CTRL SPRINT   F FLY",
+                "LMB BREAK   RMB PLACE   1-9 HOTBAR",
+                "E INVENTORY   C CRAFT",
+                "R RESPAWN   G EAT   T DAY-NIGHT",
+                "F5 SAVE   F9 LOAD",
+            ];
+            let lx = panel.x + 34.0 * s;
+            let mut y = panel.y + 92.0 * s;
+            for line in lines {
+                if !line.is_empty() {
+                    push_text_shadow(
+                        &mut v,
+                        &layout,
+                        line,
+                        lx,
+                        y,
+                        2.0 * s,
+                        [0.88, 0.88, 0.94],
+                        1.0,
+                    );
+                }
+                y += 21.0 * s;
+            }
+
+            // world info
             let seed = format!(
                 "SEED {}",
                 self.chunks.as_ref().map(|c| c.seed()).unwrap_or(0)
             );
-            push_text(&mut v, &seed, -0.7, -0.26, 0.016, [0.6, 0.6, 0.7]);
             let pos = self.player.position;
-            let pos = format!("XYZ {} {} {}", pos.x as i32, pos.y as i32, pos.z as i32);
-            push_text(&mut v, &pos, -0.7, -0.32, 0.016, [0.6, 0.6, 0.7]);
-            let hp = format!(
-                "HP {}  FOOD {}",
-                self.survival.health as i32, self.survival.hunger as i32
+            let info = format!(
+                "{}   XYZ {} {} {}   HP {}   FOOD {}",
+                seed,
+                pos.x as i32,
+                pos.y as i32,
+                pos.z as i32,
+                self.survival.health as i32,
+                self.survival.hunger as i32
             );
-            push_text(&mut v, &hp, -0.7, -0.38, 0.016, [0.6, 0.6, 0.7]);
+            push_text_shadow(
+                &mut v,
+                &layout,
+                &info,
+                lx,
+                panel.y + panel.h - 34.0 * s,
+                1.8 * s,
+                [0.60, 0.60, 0.70],
+                1.0,
+            );
             return v;
         }
 
-        // --- stage 11: health + hunger HUD (top-left) ---
+        // --- survival HUD (top-left bars) ---
         let surv = &self.survival;
-        // health bar (red) + hunger bar (orange), each 20 -> width 0.4
-        v.extend(rect(
-            -0.98,
-            0.96,
-            0.4 * (surv.health / surv.max_health).clamp(0.0, 1.0),
-            0.02,
+        let hp = (surv.health / surv.max_health).clamp(0.0, 1.0);
+        let food = (surv.hunger / surv.max_hunger).clamp(0.0, 1.0);
+        let lx = 14.0 * s;
+        let bx = 50.0 * s;
+        let bar_w = 150.0 * s;
+        let bar_h = 8.0 * s;
+        push_text_shadow(
+            &mut v,
+            &layout,
+            "HP",
+            lx,
+            13.0 * s,
+            2.0 * s,
+            [1.0, 1.0, 1.0],
+            1.0,
+        );
+        push_rect(
+            &mut v,
+            &layout,
+            Rect::new(bx, 14.0 * s, bar_w, bar_h),
+            [0.10, 0.05, 0.06],
+            0.85,
+        );
+        push_rect(
+            &mut v,
+            &layout,
+            Rect::new(bx, 14.0 * s, bar_w * hp, bar_h),
             [0.85, 0.15, 0.15],
-        ));
-        v.extend(rect(-0.98, 0.93, 0.4, 0.02, [0.25, 0.1, 0.1])); // bg
-        v.extend(rect(
-            -0.98,
-            0.90,
-            0.4 * (surv.hunger / surv.max_hunger).clamp(0.0, 1.0),
-            0.02,
-            [0.9, 0.55, 0.1],
-        ));
-        v.extend(rect(-0.98, 0.875, 0.4, 0.02, [0.25, 0.15, 0.05])); // bg
+            1.0,
+        );
+        push_text_shadow(
+            &mut v,
+            &layout,
+            "FOOD",
+            lx,
+            31.0 * s,
+            2.0 * s,
+            [1.0, 1.0, 1.0],
+            1.0,
+        );
+        push_rect(
+            &mut v,
+            &layout,
+            Rect::new(bx, 32.0 * s, bar_w, bar_h),
+            [0.10, 0.07, 0.03],
+            0.85,
+        );
+        push_rect(
+            &mut v,
+            &layout,
+            Rect::new(bx, 32.0 * s, bar_w * food, bar_h),
+            [0.90, 0.55, 0.10],
+            1.0,
+        );
 
-        // --- Minecraft-style hotbar (bottom-centre, 9 slots, selected white border) ---
-        let n = self.hotbar.len().min(9);
-        let slot = 0.072f32;
-        let start_x = -(n as f32 * slot) / 2.0;
-        let hy = -0.97;
-        for i in 0..n {
-            let x = start_x + i as f32 * slot;
-            let block = self.hotbar.slots().get(i).copied().unwrap_or(AIR);
-            let count = self.inventory.count_of(block);
-            let stack = if block != AIR && count > 0 {
-                Some((block, count))
-            } else if block != AIR {
-                Some((block, 0))
-            } else {
-                None
-            };
-            draw_slot(
-                &mut v,
-                &self.registry,
-                x,
-                hy,
-                slot * 0.96,
-                stack,
-                i == self.hotbar.selected_index(),
-            );
-        }
-
+        // --- hotbar HUD (actual inventory slots 0..9); the inventory panel has its own row ---
         if !self.screen.open {
+            let pad = 5.0 * s;
+            let first = layout.hotbar[0];
+            let last = layout.hotbar[layout.hotbar.len() - 1];
+            let bar = Rect::new(
+                first.x - pad,
+                first.y - pad,
+                last.right() - first.x + 2.0 * pad,
+                first.h + 2.0 * pad,
+            );
+            push_rect(&mut v, &layout, bar, [0.0, 0.0, 0.0], 0.42);
+            push_rect(
+                &mut v,
+                &layout,
+                Rect::new(bar.x, bar.y, bar.w, (1.5 * s).max(1.0)),
+                [0.90, 0.90, 0.95],
+                0.22,
+            );
+
+            // While playing the cursor is grabbed, so hovering the HUD isn't meaningful.
+            let hover_hotbar = if self.cursor_grabbed {
+                None
+            } else {
+                layout.hotbar_hit(self.cursor_px)
+            };
+            for i in 0..layout.hotbar.len() {
+                let stack = self.inventory.get(i).map(|st| (st.block, st.count as u32));
+                draw_stack(
+                    &mut v,
+                    &layout,
+                    &self.registry,
+                    layout.hotbar[i],
+                    stack,
+                    i == self.hotbar.selected_index(),
+                    hover_hotbar == Some(i),
+                    1.0,
+                );
+            }
+
+            // selected item name above the bar
+            if let Some(st) = self.inventory.get(self.hotbar.selected_index()) {
+                let name = self.registry.block(st.block).name.to_uppercase();
+                let cx = (first.x + last.right()) * 0.5;
+                push_text_centered(
+                    &mut v,
+                    &layout,
+                    &name,
+                    cx,
+                    bar.y - 15.0 * s,
+                    2.2 * s,
+                    [1.0, 1.0, 1.0],
+                    0.92,
+                );
+            }
+
             return v;
         }
 
-        // --- Minecraft-style inventory screen (E) ---
-        v.extend(rect(-1.0, -1.0, 2.0, 2.0, [0.0, 0.0, 0.0])); // dim
-        // panel
-        v.extend(rect(-0.55, -0.55, 1.10, 1.05, [0.45, 0.45, 0.45]));
-        v.extend(rect(-0.545, -0.545, 1.09, 1.04, [0.62, 0.62, 0.62]));
-        push_text(&mut v, "INVENTORY", -0.5, 0.44, 0.022, [0.1, 0.1, 0.1]);
+        // --- inventory screen (E) ---
+        push_rect(
+            &mut v,
+            &layout,
+            Rect::new(0.0, 0.0, sw, sh),
+            [0.0, 0.0, 0.0],
+            0.55,
+        );
+        let panel = layout.panel;
+        push_rect(
+            &mut v,
+            &layout,
+            Rect::new(panel.x + 5.0 * s, panel.y + 5.0 * s, panel.w, panel.h),
+            [0.0, 0.0, 0.0],
+            0.45,
+        );
+        push_rect(&mut v, &layout, panel, [0.09, 0.09, 0.11], 1.0);
+        push_rect(
+            &mut v,
+            &layout,
+            panel.inset(2.0 * s),
+            [0.40, 0.40, 0.43],
+            1.0,
+        );
+        // header strip
+        push_rect(
+            &mut v,
+            &layout,
+            Rect::new(
+                panel.x + 2.0 * s,
+                panel.y + 2.0 * s,
+                panel.w - 4.0 * s,
+                34.0 * s,
+            ),
+            [0.31, 0.31, 0.34],
+            1.0,
+        );
+        push_text_shadow(
+            &mut v,
+            &layout,
+            "INVENTORY",
+            layout.title[0],
+            layout.title[1],
+            3.2 * s,
+            [1.0, 1.0, 1.0],
+            1.0,
+        );
+        push_text_shadow(
+            &mut v,
+            &layout,
+            "CRAFTING",
+            layout.craft_title[0],
+            layout.craft_title[1],
+            2.0 * s,
+            [0.12, 0.12, 0.14],
+            1.0,
+        );
 
-        // 3x9 main inventory + 9-slot hotbar row, Minecraft layout
-        let slots = self.inventory.slots();
-        let cols = 9;
-        let slot = 0.10f32;
-        let sx = -0.5;
-        // main 27 (rows 0..3 of inventory[9..36])
-        for (i, s) in slots.iter().skip(9).enumerate() {
-            let col = (i % cols) as f32;
-            let row = (i / cols) as f32;
-            let x = sx + col * slot;
-            let y = 0.20 - row * slot;
-            let stack = s.map(|st| (st.block, st.count as u32));
-            draw_slot(&mut v, &self.registry, x, y, slot * 0.92, stack, false);
-        }
-        // hotbar row (inventory[0..9]) at bottom of panel
-        for (i, s) in slots.iter().take(9).enumerate() {
-            let x = sx + i as f32 * slot;
-            let y = -0.42;
-            let stack = s.map(|st| (st.block, st.count as u32));
-            draw_slot(
+        let hovered = layout.hit_test(self.cursor_px);
+        for i in 0..layout.slots.len() {
+            let stack = self.inventory.get(i).map(|st| (st.block, st.count as u32));
+            let selected = i < 9 && i == self.hotbar.selected_index();
+            draw_stack(
                 &mut v,
+                &layout,
                 &self.registry,
-                x,
-                y,
-                slot * 0.92,
+                layout.slots[i],
                 stack,
-                i == self.hotbar.selected_index(),
+                selected,
+                hovered == Some(SlotId::Inv(i)),
+                1.0,
             );
         }
 
-        // 2x2 crafting + arrow + result (Minecraft)
-        let cx = 0.42;
-        let cy = 0.30;
-        push_text(&mut v, "CRAFTING", cx, cy + 0.10, 0.016, [0.1, 0.1, 0.1]);
-        for y in 0..2 {
-            for x in 0..2 {
-                let block = self.crafting.get(x, y);
-                let stack = block.map(|b| (b, 1u32));
-                draw_slot(
+        let size = self.crafting.size();
+        for i in 0..layout.craft.len() {
+            let (x, y) = (i % size, i / size);
+            let stack = self.crafting.get(x, y).map(|block| (block, 1u32));
+            draw_stack(
+                &mut v,
+                &layout,
+                &self.registry,
+                layout.craft[i],
+                stack,
+                false,
+                hovered == Some(SlotId::Craft(i)),
+                1.0,
+            );
+        }
+
+        let result = self.recipes.find_match(&self.crafting).map(|r| r.result());
+        let rstack = result.map(|r| (r.block, r.count as u32));
+        draw_stack(
+            &mut v,
+            &layout,
+            &self.registry,
+            layout.result,
+            rstack,
+            true,
+            hovered == Some(SlotId::Result),
+            1.0,
+        );
+
+        // arrow from the 2×2 grid to the result
+        let ax = layout.craft[1].right() + 7.0 * s;
+        let ay = layout.result.center()[1];
+        let aw = (layout.result.x - ax - 8.0 * s).max(0.0);
+        if aw > 0.0 {
+            push_rect(
+                &mut v,
+                &layout,
+                Rect::new(ax, ay - 1.5 * s, aw, 3.0 * s),
+                [0.12, 0.12, 0.14],
+                0.85,
+            );
+            push_rect(
+                &mut v,
+                &layout,
+                Rect::new(ax + aw - 3.0 * s, ay - 5.0 * s, 3.0 * s, 10.0 * s),
+                [0.12, 0.12, 0.14],
+                0.85,
+            );
+        }
+
+        push_text_centered(
+            &mut v,
+            &layout,
+            "LMB MOVE   RMB SPLIT   SHIFT QUICK MOVE   E CLOSE",
+            layout.hint[0],
+            layout.hint[1],
+            1.7 * s,
+            [0.92, 0.92, 0.96],
+            0.85,
+        );
+
+        // hovered-item tooltip
+        if let Some(slot) = hovered {
+            let stack: Option<(BlockId, u32)> = match slot {
+                SlotId::Inv(i) => self.inventory.get(i).map(|st| (st.block, st.count as u32)),
+                SlotId::Craft(i) => self
+                    .crafting
+                    .get(i % size, i / size)
+                    .map(|block| (block, 1)),
+                SlotId::Result => rstack,
+            };
+            if let Some((block, count)) = stack {
+                let name = self.registry.block(block).name.to_uppercase();
+                let label = if count > 1 {
+                    format!("{} X{}", name, count)
+                } else {
+                    name
+                };
+                let px = 2.2 * s;
+                let tw = text::text_width(&label, px);
+                let padding = 6.0 * s;
+                let twidth = tw + 2.0 * padding;
+                let theight = px * 5.0 + 2.0 * padding;
+                let mut tx = self.cursor_px[0] + 14.0 * s;
+                let mut ty = self.cursor_px[1] + 10.0 * s;
+                if tx + twidth > sw - 4.0 * s {
+                    tx = sw - twidth - 4.0 * s;
+                }
+                if ty + theight > sh - 4.0 * s {
+                    ty = self.cursor_px[1] - theight - 8.0 * s;
+                }
+                push_rect(
                     &mut v,
-                    &self.registry,
-                    cx + x as f32 * slot * 0.8,
-                    cy - y as f32 * slot * 0.8,
-                    slot * 0.74,
-                    stack,
-                    false,
+                    &layout,
+                    Rect::new(tx, ty, twidth, theight),
+                    [0.02, 0.02, 0.03],
+                    0.90,
+                );
+                push_text_px(
+                    &mut v,
+                    &layout,
+                    &label,
+                    tx + padding,
+                    ty + padding,
+                    px,
+                    [1.0, 1.0, 1.0],
+                    1.0,
                 );
             }
         }
-        push_text(&mut v, "-", cx + 0.20, cy - 0.02, 0.024, [0.1, 0.1, 0.1]); // arrow-ish
-        let result = self.recipes.find_match(&self.crafting).map(|r| r.result());
-        let rstack = result.map(|r| (r.block, r.count as u32));
-        draw_slot(
-            &mut v,
-            &self.registry,
-            cx + 0.26,
-            cy - slot * 0.4,
-            slot * 0.9,
-            rstack,
-            true,
-        );
+
+        // item held by the cursor
+        if let Some(cursor) = self.screen.cursor_item {
+            let sz = layout.slot_size * 0.72;
+            let r = Rect::new(
+                self.cursor_px[0] - sz * 0.5,
+                self.cursor_px[1] - sz * 0.5,
+                sz,
+                sz,
+            );
+            draw_block_icon(&mut v, &layout, &self.registry, r, cursor.block, 1.0);
+            draw_count(&mut v, &layout, r, cursor.count as u32);
+        }
+
         v
     }
 

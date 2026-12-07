@@ -153,6 +153,58 @@ impl Inventory {
     pub fn take(&mut self, block: BlockId, count: u8) -> u8 {
         self.remove(block, count)
     }
+
+    /// Take up to `count` items from **exactly** slot `index` (used by the UI cursor).
+    /// Returns the taken stack, or `None` when the slot is empty.
+    pub fn take_from(&mut self, index: usize, count: u8) -> Option<ItemStack> {
+        let slot = self.slots.get_mut(index)?;
+        let stack = slot.as_mut()?;
+        let block = stack.block;
+        let take = count.min(stack.count);
+        if take == 0 {
+            return None;
+        }
+        stack.count -= take;
+        if stack.count == 0 {
+            *slot = None;
+        }
+        Some(ItemStack::new(block, take))
+    }
+
+    /// Add `stack` into only the slots in `range`, merging into partial stacks first and then
+    /// filling empty slots. Returns the leftover that didn't fit (`None` when everything fit).
+    /// Out-of-range indices are ignored.
+    pub fn add_to_range(
+        &mut self,
+        stack: ItemStack,
+        range: std::ops::Range<usize>,
+    ) -> Option<ItemStack> {
+        let mut count = stack.count;
+        let start = range.start.min(self.slots.len());
+        let end = range.end.min(self.slots.len());
+
+        for slot in &mut self.slots[start..end] {
+            if let Some(s) = slot
+                && s.block == stack.block
+            {
+                count = s.merge(count);
+                if count == 0 {
+                    return None;
+                }
+            }
+        }
+        for slot in &mut self.slots[start..end] {
+            if slot.is_none() {
+                let take = count.min(MAX_STACK);
+                *slot = Some(ItemStack::new(stack.block, take));
+                count -= take;
+                if count == 0 {
+                    return None;
+                }
+            }
+        }
+        Some(ItemStack::new(stack.block, count))
+    }
 }
 
 /// **Inventory screen** state: open/closed + cursor. (Rendering reads this.)
@@ -293,5 +345,42 @@ mod tests {
         assert!(!s.open);
         s.toggle();
         assert!(s.open);
+    }
+
+    #[test]
+    fn take_from_exact_slot() {
+        let mut inv = Inventory::new(4);
+        inv.add(STONE, 10);
+        inv.add(DIRT, 5);
+        let taken = inv.take_from(0, 4).unwrap();
+        assert_eq!(taken, ItemStack::new(STONE, 4));
+        assert_eq!(inv.get(0).unwrap().count, 6);
+        // taking everything clears the slot
+        assert_eq!(inv.take_from(0, 64).unwrap().count, 6);
+        assert!(inv.get(0).is_none());
+        // empty slot -> None
+        assert!(inv.take_from(0, 1).is_none());
+        // out of range -> None
+        assert!(inv.take_from(99, 1).is_none());
+    }
+
+    #[test]
+    fn add_to_range_merges_then_fills_only_that_range() {
+        let mut inv = Inventory::new(6);
+        inv.add(DIRT, 3); // slot 0
+        // partial stacks merge first
+        assert!(inv.add_to_range(ItemStack::new(STONE, 10), 1..3).is_none());
+        assert!(inv.add_to_range(ItemStack::new(STONE, 60), 1..3).is_none());
+        assert_eq!(inv.get(1).unwrap().count, 64);
+        assert_eq!(inv.get(2).unwrap().count, 6);
+        assert!(inv.get(0).unwrap().block == DIRT, "slot 0 untouched");
+        // fill the last slot, then overflow
+        assert!(inv.add_to_range(ItemStack::new(STONE, 64), 1..4).is_none());
+        assert_eq!(inv.get(3).unwrap().count, 6);
+        let left = inv.add_to_range(ItemStack::new(STONE, 64), 1..4).unwrap();
+        assert_eq!(left.count, 6); // 58 merged into slot 3, 6 left over
+        // out-of-range clamps safely
+        let left = inv.add_to_range(ItemStack::new(STONE, 1), 99..120);
+        assert_eq!(left.unwrap().count, 1);
     }
 }
