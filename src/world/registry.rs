@@ -100,7 +100,7 @@ impl BlockRegistry {
             true,
             false,
             [0.4, 0.28, 0.16],
-            FT::all(tile::WOOD),
+            FT::new(tile::WOOD_TOP, tile::WOOD_TOP, tile::WOOD),
         ));
         // transparent (rendered in the transparent pass)
         r.register(mk(

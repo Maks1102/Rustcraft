@@ -61,12 +61,17 @@ assets/
       simple hotbar + block selection.
 - [x] **Stage 7 — Block variety & textures.** Block registry data, texture atlas, per-face
       textures, transparency pass ordering for water/glass.
+      Visual revision: hand-patterned procedural tiles (stone cracks, dirt clods, ragged grass
+      sides, sand ripples, gravel pebbles, bark + log rings, leaf gaps, glass frame, water waves);
+      world-axis UVs keep side textures upright; subtle per-block tint variation in the shader.
 
 ### Phase C — Game
 
 - [x] **Stage 8 — Persistence.** World seed, save/load chunks to disk, versioned format, atomic writes.
 - [x] **Stage 9 — Lighting & atmosphere.** Per-vertex ambient occlusion, directional sunlight,
       smooth lighting, skybox/gradient, distance fog, optional day/night cycle.
+      Visual revision: view-ray sky with sun/moon discs, stars and drifting clouds; smooth
+      dawn/dusk palette and moonlight fill (`src/sky.wgsl`, `src/lighting.rs`).
 - [x] **Stage 10 — Inventory & crafting.** Item stacks, inventory screen, crafting recipes.
       UI revision: hotbar and inventory share slots; textured isometric icons, drag/drop,
       shift quick-move, 2×2 crafting + result, aspect-correct pixel layout (`src/ui.rs`).

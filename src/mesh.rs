@@ -151,8 +151,21 @@ const FACES: [Face; 6] = [
     },
 ];
 
-/// Corner `[0,1]` -> UV inside a tile. Corner order matches `Face::corners`.
-const CORNER_UV: [[f32; 2]; 4] = [[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]];
+/// UV inside a tile for a face corner. Derived from **world axes**, not corner order, so every
+/// side face keeps the texture upright (V runs down world Y) and top/bottom faces lie flat.
+fn face_uv(face: &Face, c: [f32; 3]) -> [f32; 2] {
+    match face.face_kind {
+        FaceKind::Top | FaceKind::Bottom => [c[0], c[2]],
+        FaceKind::Side => {
+            let across = if face.normal_offset[0] != 0 {
+                c[2] // ±X faces: U runs along Z
+            } else {
+                c[0] // ±Z faces: U runs along X
+            };
+            [across, 1.0 - c[1]] // V=0 at the top of the face
+        }
+    }
+}
 
 fn renderable(registry: &BlockRegistry, id: crate::world::BlockId) -> bool {
     id != AIR && !registry.is_air(id)
@@ -192,8 +205,8 @@ fn emit_face(
     let (u, v, u_idx, v_idx) = tangents(n);
     let front = cell.offset(n[0], n[1], n[2]); // cell in front of the face
 
-    for (i, c) in face.corners.iter().enumerate() {
-        let [cu, cv] = CORNER_UV[i];
+    for c in face.corners.iter() {
+        let [cu, cv] = face_uv(face, *c);
         // per-corner AO: side1/side2/diagonal around `front`
         let su = if c[u_idx] > 0.5 { 1 } else { -1 };
         let sv = if c[v_idx] > 0.5 { 1 } else { -1 };
@@ -447,6 +460,56 @@ mod tests {
         assert!(uvs.len() == 24);
         // not all identical
         assert!(uvs.iter().any(|&u| u != uvs[0]));
+    }
+
+    #[test]
+    fn side_face_textures_are_upright_on_every_side() {
+        // Regression: UVs must follow world axes. Corner-order UVs rotated ±X faces 90° and
+        // flipped ±Z faces, making grass sides run vertically / upside-down.
+        let r = reg();
+        let grass = r.id_of("grass").unwrap();
+        let mut c = Chunk::new();
+        c.set_block(0, 0, 0, grass);
+        let m = mesh_chunk(&c, &r).opaque;
+        for normal in [
+            [1.0, 0.0, 0.0],
+            [-1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, -1.0],
+        ] {
+            let verts: Vec<&Vertex> = m.vertices.iter().filter(|v| v.normal == normal).collect();
+            assert_eq!(verts.len(), 4, "normal {normal:?}");
+            let top: Vec<&Vertex> = verts
+                .iter()
+                .copied()
+                .filter(|v| v.position[1] > 0.5)
+                .collect();
+            let bottom: Vec<&Vertex> = verts
+                .iter()
+                .copied()
+                .filter(|v| v.position[1] < 0.5)
+                .collect();
+            assert_eq!((top.len(), bottom.len()), (2, 2), "normal {normal:?}");
+            // U must run horizontally across the top edge...
+            assert!(
+                (top[0].uv[0] - top[1].uv[0]).abs() > 0.05,
+                "normal {normal:?}: U should run horizontally"
+            );
+            // ...and V must be constant along it, with the top above the bottom.
+            assert!(
+                (top[0].uv[1] - top[1].uv[1]).abs() < 1e-6,
+                "normal {normal:?}: V should be constant along the top edge"
+            );
+            let top_v = top.iter().map(|v| v.uv[1]).fold(f32::INFINITY, f32::min);
+            let bottom_v = bottom
+                .iter()
+                .map(|v| v.uv[1])
+                .fold(f32::NEG_INFINITY, f32::max);
+            assert!(
+                top_v < bottom_v,
+                "normal {normal:?}: top_v {top_v} should be above bottom_v {bottom_v}"
+            );
+        }
     }
 
     #[test]

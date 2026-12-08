@@ -51,8 +51,13 @@ If you use the **`x86_64-pc-windows-gnu`** toolchain instead, `dlltool` needs a 
 - **Stage 5:** first-person player ✅
 - **Stage 6:** block interaction (break/place, raycast, hotbar) ✅
 - **Stage 7:** block variety + textures (procedural atlas, per-face, transparency) ✅
+  - Visual revision: hand-patterned tiles — stone cracks, dirt clods, ragged grass sides, sand
+    ripples, gravel pebbles, bark/log rings, leaf gaps, glass frame, water waves; world-axis UVs
+    keep side textures upright; subtle per-block tint variation.
 - **Stage 8:** world persistence (versioned, atomic, seed) ✅
 - **Stage 9:** lighting & atmosphere (AO, sunlight, smooth, sky, fog, day/night) ✅
+  - Visual revision: view-ray sky with sun/moon discs, stars and drifting clouds, smooth
+    dawn/dusk palette, moonlight fill.
 - **Stage 10:** inventory & crafting ✅
   - UI revision: Minecraft-like hotbar + inventory — textured isometric item icons, mouse
     drag/drop (LMB whole stack, RMB half/one, Shift quick-move), 2×2 crafting with result slot,
