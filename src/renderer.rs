@@ -49,6 +49,8 @@ pub struct Renderer {
     ui_atlas_bind_group: wgpu::BindGroup,
     /// day/night clock `[0,1)`.
     time_of_day: f32,
+    /// Seconds used for cloud drift / star twinkle, independent of the day clock.
+    sky_time: f32,
     camera: Camera,
     depth_view: wgpu::TextureView,
     /// Per-chunk GPU meshes, keyed by world chunk position.
@@ -118,7 +120,7 @@ impl Renderer {
             contents: bytemuck::bytes_of(&CameraUniform::from_camera(&camera)),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
-        let light = LightUniform::default_for(width, height);
+        let light = LightUniform::default_for(&camera, width, height);
         let light_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("light-uniform"),
             contents: bytemuck::bytes_of(&light),
@@ -244,6 +246,7 @@ impl Renderer {
             camera,
             depth_view,
             time_of_day: 0.5, // noon; day/night optional
+            sky_time: 0.0,
             render_chunks: HashMap::new(),
         })
     }
@@ -262,6 +265,11 @@ impl Renderer {
         if day_length_seconds > 0.0 {
             self.time_of_day = (self.time_of_day + dt_seconds / day_length_seconds).rem_euclid(1.0);
         }
+    }
+
+    /// Advance the visual sky clock (cloud drift, star twinkle) even when day/night is paused.
+    pub fn advance_sky(&mut self, dt_seconds: f32) {
+        self.sky_time = (self.sky_time + dt_seconds.max(0.0)).rem_euclid(10_000.0);
     }
 
     pub fn camera_mut(&mut self) -> &mut Camera {
@@ -357,7 +365,13 @@ impl Renderer {
             0,
             bytemuck::bytes_of(&CameraUniform::from_camera(&self.camera)),
         );
-        let light = LightUniform::for_time(self.time_of_day, self.config.width, self.config.height);
+        let light = LightUniform::for_time(
+            self.time_of_day,
+            &self.camera,
+            self.sky_time,
+            self.config.width,
+            self.config.height,
+        );
         self.queue
             .write_buffer(&self.light_buffer, 0, bytemuck::bytes_of(&light));
 
@@ -480,41 +494,53 @@ struct LightUniform {
     sun_intensity: f32,
     sun_color: [f32; 3],
     ambient: f32,
+    /// Horizon color; also the fog color so terrain dissolves into the sky.
     fog_color: [f32; 3],
     fog_near: f32,
     fog_far: f32,
+    screen_width: f32,
     screen_height: f32,
+    /// Seconds; drives cloud drift and star twinkle.
+    time: f32,
+    zenith_color: [f32; 3],
+    daylight: f32,
+    sunset: f32,
+    _pad0: f32,
+    _pad1: f32,
     _pad2: f32,
+    inv_view_proj: [[f32; 4]; 4],
+    camera_pos: [f32; 3],
     _pad3: f32,
 }
 
 impl LightUniform {
-    fn for_time(time_of_day: f32, _width: u32, height: u32) -> Self {
+    fn for_time(time_of_day: f32, camera: &Camera, sky_time: f32, width: u32, height: u32) -> Self {
         let sun_dir = rustcraft::lighting::sun_direction(time_of_day).to_array();
-        let day = rustcraft::lighting::is_day(time_of_day);
-        let sun_intensity = if day { 0.75 } else { 0.05 };
-        let ambient = if day { 0.45 } else { 0.18 };
-        let sun_color = if day {
-            [1.0, 0.98, 0.92]
-        } else {
-            [0.4, 0.45, 0.7]
-        };
-        // horizon/fog color; night darker
-        let fog_color = if day {
-            [0.62, 0.78, 0.92]
-        } else {
-            [0.05, 0.06, 0.10]
-        };
+        let day = rustcraft::lighting::daylight(time_of_day);
+        let sunset = rustcraft::lighting::sunset_amount(time_of_day);
+        let (zenith, horizon) = rustcraft::lighting::sky_colors(time_of_day);
+        let sun_color = rustcraft::lighting::sun_color(time_of_day);
+        let sun_intensity = rustcraft::lighting::sun_intensity(time_of_day);
+        let ambient = rustcraft::lighting::ambient_light(time_of_day);
         Self {
             sun_dir,
             sun_intensity,
             sun_color,
             ambient,
-            fog_color,
+            fog_color: horizon,
             fog_near: 0.55 * RENDER_FOG_FAR,
             fog_far: RENDER_FOG_FAR,
+            screen_width: width.max(1) as f32,
             screen_height: height.max(1) as f32,
+            time: sky_time,
+            zenith_color: zenith,
+            daylight: day,
+            sunset,
+            _pad0: 0.0,
+            _pad1: 0.0,
             _pad2: 0.0,
+            inv_view_proj: camera.view_proj().inverse().to_cols_array_2d(),
+            camera_pos: camera.eye.to_array(),
             _pad3: 0.0,
         }
     }
@@ -524,8 +550,8 @@ impl LightUniform {
 const RENDER_FOG_FAR: f32 = 4.0 * 16.0; // ~render_distance chunks * chunk_size
 
 impl LightUniform {
-    fn default_for(width: u32, height: u32) -> Self {
-        Self::for_time(0.5, width, height)
+    fn default_for(camera: &Camera, width: u32, height: u32) -> Self {
+        Self::for_time(0.5, camera, 0.0, width, height)
     }
 }
 
@@ -872,7 +898,7 @@ mod tests {
             });
             let light_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("light"),
-                contents: bytemuck::bytes_of(&LightUniform::default_for(w, h)),
+                contents: bytemuck::bytes_of(&LightUniform::default_for(&camera, w, h)),
                 usage: wgpu::BufferUsages::UNIFORM,
             });
             let bgl = pipeline.get_bind_group_layout(0);
@@ -1133,5 +1159,16 @@ mod tests {
             let _ = device.poll(wgpu::PollType::wait_indefinitely());
             // reaching here without a wgpu validation panic == success
         });
+    }
+
+    #[test]
+    fn light_uniform_matches_wgsl_layout() {
+        // voxel.wgsl / sky.wgsl declare the same struct by hand; guard the numeric layout so a
+        // Rust-side field edit can't silently shift `inv_view_proj`/`camera_pos`.
+        assert_eq!(std::mem::size_of::<LightUniform>(), 176);
+        assert_eq!(std::mem::offset_of!(LightUniform, zenith_color), 64);
+        assert_eq!(std::mem::offset_of!(LightUniform, daylight), 76);
+        assert_eq!(std::mem::offset_of!(LightUniform, inv_view_proj), 96);
+        assert_eq!(std::mem::offset_of!(LightUniform, camera_pos), 160);
     }
 }

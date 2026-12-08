@@ -291,6 +291,8 @@ impl ApplicationHandler for App {
             } else {
                 renderer.set_time_of_day(0.5); // noon
             }
+            // Clouds/stars keep animating even while the day clock is paused.
+            renderer.advance_sky(dt);
 
             // --- upload changed meshes ---
             let (changed, removed) = chunks.drain_changed();

@@ -1,8 +1,9 @@
 //! **Procedural texture atlas.** No external image files, no `image` dependency.
 //!
 //! We generate a small RGBA8 atlas in memory: one `TILE_SIZE`×`TILE_SIZE` tile per
-//! `tile::*` constant, filled from a base color with subtle deterministic pixel variation
-//! (and an outline on some tiles). Tiles are referenced by index in `Block::tiles`.
+//! `tile::*` constant. Each tile is drawn from a base color plus deterministic,
+//! hand-tuned patterns (grain, pebbles, cracks, bark, leaves, glass, waves) so blocks read
+//! as materials rather than flat noise. Tiles are referenced by index in `Block::tiles`.
 //! NEAREST filtering. Rendered sRGB (`Rgba8UnormSrgb`).
 
 use crate::world::BlockRegistry;
@@ -22,28 +23,32 @@ pub mod tile {
     pub const SAND: u16 = 5;
     pub const GRAVEL: u16 = 6;
     pub const BEDROCK: u16 = 7;
+    /// Bark / log side.
     pub const WOOD: u16 = 8;
     pub const LEAVES: u16 = 9;
     pub const GLASS: u16 = 10;
     pub const WATER: u16 = 11;
+    /// Log end-grain (rings), used for the top/bottom of wooden blocks.
+    pub const WOOD_TOP: u16 = 12;
     /// total tiles allocated in the atlas
-    pub const COUNT: u16 = 16;
+    pub const COUNT: u16 = 13;
 }
 
 /// Base linear-ish color per tile (indexed by `tile::*`).
 fn tile_color(t: u16) -> [f32; 3] {
     match t {
-        tile::STONE => [0.5, 0.5, 0.5],
-        tile::DIRT => [0.45, 0.32, 0.22],
-        tile::GRASS_TOP => [0.36, 0.55, 0.28],
-        tile::GRASS_SIDE => [0.42, 0.40, 0.24],
-        tile::SAND => [0.82, 0.78, 0.55],
-        tile::GRAVEL => [0.45, 0.43, 0.42],
-        tile::BEDROCK => [0.1, 0.1, 0.1],
-        tile::WOOD => [0.4, 0.28, 0.16],
-        tile::LEAVES => [0.25, 0.45, 0.2],
-        tile::GLASS => [0.8, 0.9, 0.95],
-        tile::WATER => [0.2, 0.4, 0.8],
+        tile::STONE => [0.5, 0.5, 0.52],
+        tile::DIRT => [0.43, 0.30, 0.20],
+        tile::GRASS_TOP => [0.33, 0.55, 0.24],
+        tile::GRASS_SIDE => [0.40, 0.39, 0.23],
+        tile::SAND => [0.83, 0.78, 0.55],
+        tile::GRAVEL => [0.45, 0.44, 0.43],
+        tile::BEDROCK => [0.12, 0.12, 0.13],
+        tile::WOOD => [0.38, 0.25, 0.14],
+        tile::WOOD_TOP => [0.44, 0.30, 0.17],
+        tile::LEAVES => [0.25, 0.46, 0.20],
+        tile::GLASS => [0.80, 0.91, 0.98],
+        tile::WATER => [0.16, 0.38, 0.74],
         _ => [1.0, 0.0, 1.0], // magenta = missing texture
     }
 }
@@ -56,50 +61,234 @@ pub struct Atlas {
     pub height: u32,
 }
 
-fn tile_px(tile_idx: u16, local_x: u32, local_y: u32) -> [u8; 4] {
-    let base = tile_color(tile_idx);
-    // deterministic subtle variation per texel
-    let n = hash3(tile_idx as u32, local_x, local_y);
-    let var = (n - 0.5) * 0.08; // +/-4%
-    let shade = 1.0 + var;
-    let mut rgba = [
-        to_u8(base[0] * shade),
-        to_u8(base[1] * shade),
-        to_u8(base[2] * shade),
-        255,
-    ];
-
-    match tile_idx {
-        // glass: transparent body + opaque border
-        tile::GLASS => {
-            let border = local_x == 0
-                || local_y == 0
-                || local_x == TILE_SIZE - 1
-                || local_y == TILE_SIZE - 1;
-            rgba[3] = if border { 255 } else { 90 };
+/// Color of one texel of `tile_idx`. Alpha is straight (non-premultiplied).
+fn tile_px(tile_idx: u16, x: u32, y: u32) -> [u8; 4] {
+    let n = hash3(tile_idx as u32, x, y);
+    let [r, g, b, a] = match tile_idx {
+        tile::STONE => stone_px(x, y, n),
+        tile::DIRT => dirt_px(x, y, n),
+        tile::GRASS_TOP => grass_top_px(x, y, n),
+        tile::GRASS_SIDE => grass_side_px(x, y, n),
+        tile::SAND => sand_px(x, y, n),
+        tile::GRAVEL => gravel_px(x, y, n),
+        tile::BEDROCK => bedrock_px(x, y, n),
+        tile::WOOD => bark_px(x, y, n),
+        tile::WOOD_TOP => wood_top_px(x, y, n),
+        tile::LEAVES => leaves_px(x, y, n),
+        tile::GLASS => glass_px(x, y),
+        tile::WATER => water_px(x, y, n),
+        _ => {
+            let base = tile_color(tile_idx);
+            let v = 1.0 + (n - 0.5) * 0.08;
+            [base[0] * v, base[1] * v, base[2] * v, 1.0]
         }
-        // water: semi-transparent
-        tile::WATER => rgba[3] = 150,
-        // leaves: speckled holes
-        tile::LEAVES => {
-            if hash3(tile_idx as u32 + 99, local_x, local_y) < 0.18 {
-                rgba[3] = 0;
-            }
-        }
-        // wood: vertical grain
-        tile::WOOD => {
-            let grain = (local_x + (local_y / 4)).is_multiple_of(4) as i32 as f32 * -0.08;
-            rgba[0] = to_u8(base[0] * (1.0 + grain));
-            rgba[1] = to_u8(base[1] * (1.0 + grain));
-            rgba[2] = to_u8(base[2] * (1.0 + grain));
-        }
-        _ => {}
-    }
-    rgba
+    };
+    [to_u8(r), to_u8(g), to_u8(b), to_u8(a)]
 }
 
-/// Build the procedural atlas. (`registry` is accepted for future per-block tiles; tiles
-/// currently use built-in colors.)
+fn stone_px(x: u32, y: u32, n: f32) -> [f32; 4] {
+    // Mottled gray with a few darker cracks and lighter flecks.
+    let coarse = hash3(100, x / 4, y / 4);
+    let v = 0.50 + (n - 0.5) * 0.10 + (coarse - 0.5) * 0.06;
+    let mut c = [v, v, v + 0.015];
+    if hash3(101, x / 2, y / 2) < 0.10 {
+        c = shade(c, 0.78);
+    }
+    if n > 0.965 {
+        c = shade(c, 1.10);
+    }
+    // A shallow diagonal crack.
+    if (x + y * 3).is_multiple_of(17) {
+        c = shade(c, 0.84);
+    }
+    [c[0], c[1], c[2], 1.0]
+}
+
+fn dirt_px(x: u32, y: u32, n: f32) -> [f32; 4] {
+    let v = (n - 0.5) * 0.14;
+    let clump = hash3(201, x / 2, y / 2);
+    let c = if clump < 0.12 {
+        // pebble / root
+        [0.29, 0.19, 0.11]
+    } else if clump > 0.90 {
+        // lighter clod
+        [0.53, 0.39, 0.26]
+    } else {
+        [0.43 + v, 0.30 + v, 0.20 + v * 0.8]
+    };
+    [c[0], c[1], c[2], 1.0]
+}
+
+fn grass_top_px(x: u32, y: u32, n: f32) -> [f32; 4] {
+    let v = (n - 0.5) * 0.16;
+    let blade = hash3(301, x / 2, y);
+    let mut c = [0.30 + v, 0.54 + v, 0.23 + v * 0.7];
+    if blade < 0.14 {
+        c = shade(c, 0.80);
+    } else if n > 0.94 {
+        c = [0.42, 0.67, 0.29];
+    }
+    [c[0], c[1], c[2], 1.0]
+}
+
+fn grass_side_px(x: u32, y: u32, n: f32) -> [f32; 4] {
+    // Grass overhangs a dirt body with a ragged top edge.
+    let depth = 3 + (hash3(401, x, 0) * 3.0) as u32; // 3..=5 texels
+    let v = (n - 0.5) * 0.12;
+    let c = if y < depth {
+        [0.29 + v, 0.53 + v, 0.22 + v * 0.7]
+    } else if y == depth {
+        // shaded transition
+        [0.23, 0.37, 0.15]
+    } else {
+        let clump = hash3(402, x / 2, y / 2);
+        if clump < 0.12 {
+            [0.29, 0.19, 0.11]
+        } else {
+            [0.43 + v, 0.30 + v, 0.20 + v * 0.8]
+        }
+    };
+    [c[0], c[1], c[2], 1.0]
+}
+
+fn sand_px(x: u32, y: u32, n: f32) -> [f32; 4] {
+    let ripple = ((x as f32 * 0.7 + y as f32 * 2.1).sin() * 0.5 + 0.5) * 0.035;
+    let v = (n - 0.5) * 0.07 - ripple;
+    let mut c = [0.84 + v, 0.79 + v, 0.56 + v * 0.6];
+    if n > 0.975 {
+        c = shade(c, 0.90);
+    }
+    [c[0], c[1], c[2], 1.0]
+}
+
+fn gravel_px(x: u32, y: u32, n: f32) -> [f32; 4] {
+    // 4×4 pebble cells with darker gaps and a lit top-left corner.
+    let h = hash3(601, x / 4, y / 4);
+    let v = (n - 0.5) * 0.08;
+    let base = 0.34 + h * 0.26;
+    let mut c = [base + v, base + v, base + v * 0.9 + 0.01];
+    if x.is_multiple_of(4) || y.is_multiple_of(4) {
+        c = shade(c, 0.72);
+    } else if x % 4 == 1 && y % 4 == 1 {
+        c = shade(c, 1.14);
+    }
+    [c[0], c[1], c[2], 1.0]
+}
+
+fn bedrock_px(x: u32, y: u32, n: f32) -> [f32; 4] {
+    let chunk = hash3(701, x / 3, y / 3);
+    let v = (n - 0.5) * 0.04;
+    let base = if chunk < 0.28 {
+        0.06
+    } else if chunk > 0.78 {
+        0.21
+    } else {
+        0.13
+    };
+    let mut c = [base + v, base + v, base + v + 0.01];
+    if (x * 2 + y).is_multiple_of(9) {
+        c = shade(c, 0.70);
+    }
+    [c[0], c[1], c[2], 1.0]
+}
+
+fn bark_px(x: u32, y: u32, n: f32) -> [f32; 4] {
+    // Vertical bark grooves: variation is primarily per column.
+    let grain = hash3(801, x, 0);
+    let knot = hash3(802, x / 3, y / 3);
+    let v = (grain - 0.5) * 0.16 + (n - 0.5) * 0.05;
+    let mut c = [0.38 + v, 0.25 + v * 0.8, 0.14 + v * 0.6];
+    if grain < 0.18 {
+        c = shade(c, 0.70);
+    } else if grain > 0.86 {
+        c = shade(c, 1.12);
+    }
+    if knot > 0.91 {
+        c = shade(c, 0.78);
+    }
+    [c[0], c[1], c[2], 1.0]
+}
+
+fn wood_top_px(x: u32, y: u32, n: f32) -> [f32; 4] {
+    // Concentric rings around the tile centre, bark ring at the edge.
+    let dx = x as f32 - 7.5;
+    let dy = y as f32 - 7.5;
+    let r = (dx * dx + dy * dy).sqrt();
+    let ring = (r * 2.1 + (hash3(901, 0, 0) - 0.5) * 1.4).sin() * 0.5 + 0.5;
+    let v = (n - 0.5) * 0.05;
+    let mut c = [
+        0.44 + ring * 0.07 + v,
+        0.30 + ring * 0.05 + v,
+        0.17 + ring * 0.03 + v,
+    ];
+    if r < 1.6 {
+        c = shade(c, 0.80);
+    }
+    if r > 6.8 {
+        c = [0.34, 0.22, 0.12];
+    }
+    [c[0], c[1], c[2], 1.0]
+}
+
+fn leaves_px(x: u32, y: u32, n: f32) -> [f32; 4] {
+    let cluster = hash3(1001, x / 2, y / 2);
+    let v = (n - 0.5) * 0.18;
+    let mut c = [
+        0.20 + v + cluster * 0.08,
+        0.42 + v + cluster * 0.10,
+        0.16 + v * 0.6,
+    ];
+    if cluster > 0.85 {
+        c = shade(c, 1.18);
+    } else if cluster < 0.16 {
+        c = shade(c, 0.78);
+    }
+    // Irregular gaps so leaves read as foliage, not a solid cube.
+    let a = if hash3(1002, x, y) < 0.14 { 0.0 } else { 1.0 };
+    [c[0], c[1], c[2], a]
+}
+
+fn glass_px(x: u32, y: u32) -> [f32; 4] {
+    let border = x == 0 || y == 0 || x == TILE_SIZE - 1 || y == TILE_SIZE - 1;
+    let shine = x.abs_diff(y) <= 1 && (3..=12).contains(&x);
+    let mut c = [0.78, 0.90, 0.98];
+    let a;
+    if border {
+        c = [0.63, 0.80, 0.92];
+        a = 0.88;
+    } else if shine {
+        a = 0.34;
+    } else {
+        a = 0.10;
+    }
+    // Tiny bright corner reflections.
+    if (x == 1 && y == 1) || (x == 14 && y == 14) {
+        c = [0.96, 0.99, 1.0];
+    }
+    [c[0], c[1], c[2], a]
+}
+
+fn water_px(x: u32, y: u32, n: f32) -> [f32; 4] {
+    let phase = hash3(1101, x / 4, 0) * 6.0;
+    let wave = (x as f32 * 0.8 + y as f32 * 1.7 + phase).sin() * 0.5 + 0.5;
+    let v = (n - 0.5) * 0.05;
+    let deep = 0.06 + wave * 0.05;
+    let mut c = [
+        0.10 + deep + v,
+        0.30 + deep * 1.6 + v,
+        0.62 + deep * 1.4 + v,
+    ];
+    if wave > 0.88 {
+        c = [0.44, 0.66, 0.90]; // crest highlight
+    }
+    [c[0], c[1], c[2], 0.62]
+}
+
+fn shade(c: [f32; 3], f: f32) -> [f32; 3] {
+    [c[0] * f, c[1] * f, c[2] * f]
+}
+
+/// Build the procedural atlas.
 pub fn build_atlas(_registry: &BlockRegistry) -> Atlas {
     let cols = TILES_PER_ROW;
     let count = tile::COUNT as u32;
@@ -171,6 +360,16 @@ fn hash3(a: u32, b: u32, c: u32) -> f32 {
 mod tests {
     use super::*;
 
+    fn tile_pixels(t: u16) -> Vec<[u8; 4]> {
+        let mut out = Vec::new();
+        for y in 0..TILE_SIZE {
+            for x in 0..TILE_SIZE {
+                out.push(tile_px(t, x, y));
+            }
+        }
+        out
+    }
+
     #[test]
     fn atlas_size_and_nonempty() {
         let r = BlockRegistry::with_defaults();
@@ -194,6 +393,7 @@ mod tests {
     fn distinct_tiles_distinct_uv() {
         assert_ne!(tile_uv(tile::STONE), tile_uv(tile::DIRT));
         assert_ne!(tile_uv(tile::GRASS_TOP), tile_uv(tile::GRASS_SIDE));
+        assert_ne!(tile_uv(tile::WOOD), tile_uv(tile::WOOD_TOP));
     }
 
     #[test]
@@ -210,5 +410,59 @@ mod tests {
         assert!(tile_color(tile::STONE)[0] > 0.4);
         assert!(tile_color(tile::GRASS_TOP)[1] > tile_color(tile::GRASS_TOP)[0]);
         assert!(tile_color(tile::DIRT)[0] > tile_color(tile::DIRT)[2]);
+    }
+
+    #[test]
+    fn textured_tiles_have_many_shades() {
+        // Real patterns, not flat fill: several distinct colors per tile.
+        for t in [
+            tile::STONE,
+            tile::DIRT,
+            tile::SAND,
+            tile::GRAVEL,
+            tile::WOOD,
+        ] {
+            let colors: std::collections::HashSet<[u8; 4]> = tile_pixels(t).into_iter().collect();
+            assert!(
+                colors.len() >= 8,
+                "tile {t} has only {} colors",
+                colors.len()
+            );
+        }
+    }
+
+    #[test]
+    fn grass_side_green_on_top_brown_below() {
+        let top = tile_px(tile::GRASS_SIDE, 8, 0);
+        let bottom = tile_px(tile::GRASS_SIDE, 8, TILE_SIZE - 1);
+        assert!(top[1] > top[0], "top should be green: {top:?}");
+        assert!(bottom[0] > bottom[2], "bottom should be brown: {bottom:?}");
+    }
+
+    #[test]
+    fn leaves_have_holes_and_solid_pixels() {
+        let px = tile_pixels(tile::LEAVES);
+        assert!(px.iter().any(|p| p[3] == 0), "leaves need transparent gaps");
+        assert!(px.iter().filter(|p| p[3] == 255).count() > 100);
+    }
+
+    #[test]
+    fn glass_is_transparent_center_opaque_frame() {
+        let center = tile_px(tile::GLASS, TILE_SIZE / 2 + 3, TILE_SIZE / 2);
+        let frame = tile_px(tile::GLASS, 0, TILE_SIZE / 2);
+        assert!(
+            center[3] < 64,
+            "glass center should be see-through: {center:?}"
+        );
+        assert!(frame[3] > 200, "glass frame should be solid: {frame:?}");
+    }
+
+    #[test]
+    fn wood_top_has_rings_and_bark_ring() {
+        let center = tile_px(tile::WOOD_TOP, TILE_SIZE / 2, TILE_SIZE / 2);
+        let edge = tile_px(tile::WOOD_TOP, 0, TILE_SIZE / 2);
+        assert_ne!(center, edge);
+        // Edge is the dark bark ring.
+        assert!(edge[0] < 100, "bark ring should be dark: {edge:?}");
     }
 }
