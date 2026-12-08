@@ -712,14 +712,14 @@ impl App {
 
         match button {
             MouseButton::Left => {
-                // break -> drop (stage 11) -> collect into inventory (stage 10)
                 let broken = chunks.get_block(hit.block_pos);
+                // break first, only award the drop if the block was actually removed
                 if broken != AIR
+                    && chunks.set_block(hit.block_pos, AIR)
                     && let Some(drop) = chunks.registry().drop_of(broken)
                 {
                     self.inventory.add(drop, 1);
                 }
-                chunks.set_block(hit.block_pos, AIR);
             }
             MouseButton::Right => {
                 let place = hit.prev_pos;
@@ -728,12 +728,13 @@ impl App {
                     return;
                 };
                 let block = stack.block;
-                // don't place air, don't place inside the player, and consume the selected item
+                // don't place air, don't place inside the player; only consume the item if
+                // placement actually succeeds (chunk is loaded).
                 if block != AIR
                     && !self.player.occupies(place)
-                    && self.inventory.take_from(slot, 1).is_some()
+                    && chunks.set_block(place, block)
                 {
-                    chunks.set_block(place, block);
+                    self.inventory.take_from(slot, 1);
                 }
             }
             _ => {}

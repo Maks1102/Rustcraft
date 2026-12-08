@@ -55,6 +55,8 @@ pub struct Renderer {
     depth_view: wgpu::TextureView,
     /// Per-chunk GPU meshes, keyed by world chunk position.
     render_chunks: HashMap<ChunkPos, GpuMesh>,
+    /// Byte size of the currently allocated `ui_buffer`, to avoid reallocating every frame.
+    ui_buffer_size: usize,
 }
 
 /// Mesh resident on the GPU, split by render pass.
@@ -222,7 +224,7 @@ impl Renderer {
         let ui_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("ui"),
             contents: &[],
-            usage: wgpu::BufferUsages::VERTEX,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
         });
 
         Ok(Self {
@@ -248,6 +250,7 @@ impl Renderer {
             time_of_day: 0.5, // noon; day/night optional
             sky_time: 0.0,
             render_chunks: HashMap::new(),
+            ui_buffer_size: 0,
         })
     }
 
@@ -327,11 +330,13 @@ impl Renderer {
         self.camera.set_aspect(width, height);
     }
 
-    fn reconfigure(&self) {
+    fn reconfigure(&mut self) {
         if self.config.width == 0 || self.config.height == 0 {
             return;
         }
         self.surface.configure(&self.device, &self.config);
+        self.depth_view = create_depth_view(&self.device, self.config.width, self.config.height);
+        self.camera.set_aspect(self.config.width, self.config.height);
     }
 
     pub fn render(&mut self) {
@@ -456,15 +461,24 @@ pub struct UiVertex {
 
 impl Renderer {
     /// Replace screen-space UI vertices (NDC `[-1,1]` + RGB).
+    /// Reuses the existing vertex buffer via `queue.write_buffer` when it is large enough,
+    /// avoiding a per-frame GPU buffer allocation.
     pub fn set_ui(&mut self, verts: Vec<UiVertex>) {
         let bytes = bytemuck::cast_slice(&verts);
-        self.ui_buffer = self
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("ui"),
-                contents: bytes,
-                usage: wgpu::BufferUsages::VERTEX,
-            });
+        if bytes.len() > self.ui_buffer_size {
+            // Grow the buffer: re-allocate with COPY_DST so future frames can write into it.
+            self.ui_buffer = self
+                .device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("ui"),
+                    contents: bytes,
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                });
+            self.ui_buffer_size = bytes.len();
+        } else if !bytes.is_empty() {
+            self.queue
+                .write_buffer(&self.ui_buffer, 0, bytes);
+        }
         self.ui_verts = verts;
     }
 }
