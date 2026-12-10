@@ -8,7 +8,8 @@
 use std::collections::HashMap;
 
 use crate::texture::tile_uv;
-use crate::world::{AIR, BlockPos, BlockRegistry, CHUNK_SIZE, Chunk, ChunkPos};
+use crate::world::liquid::surface_fraction;
+use crate::world::{AIR, BlockId, BlockPos, BlockRegistry, CHUNK_SIZE, Chunk, ChunkPos};
 
 /// One mesh vertex. `#[repr(C)]` + `Pod` for direct GPU upload.
 #[repr(C)]
@@ -252,6 +253,107 @@ fn tangents(normal: [i32; 3]) -> ([i32; 3], [i32; 3], usize, usize) {
     (u, v, a, b)
 }
 
+/// Emit one liquid quad. `bottom`/`top` are local Y extents (`0..=1`): side and bottom faces
+/// use them directly, top faces are raised to `top` so flowing water has a lower surface.
+#[allow(clippy::too_many_arguments)]
+fn emit_liquid_face(
+    out: &mut MeshData,
+    registry: &BlockRegistry,
+    id: BlockId,
+    face: &Face,
+    fx: f32,
+    fy: f32,
+    fz: f32,
+    bottom: f32,
+    top: f32,
+) {
+    let [u0, v0, u1, v1] = tile_uv(tile_for(registry, id, face.face_kind));
+    let du = u1 - u0;
+    let dv = v1 - v0;
+    let base = out.vertices.len() as u32;
+
+    let n = face.normal_offset;
+    let normal = [n[0] as f32, n[1] as f32, n[2] as f32];
+
+    for c in face.corners.iter() {
+        let local_y = if c[1] > 0.5 { top } else { bottom };
+        let [cu, cv] = face_uv(face, *c);
+        out.vertices.push(Vertex {
+            position: [fx + c[0], fy + local_y, fz + c[2]],
+            uv: [u0 + cu * du, v0 + cv * dv],
+            shade: face.shade,
+            normal,
+            ao: 1.0,
+        });
+    }
+    out.indices
+        .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+}
+
+/// Emit a liquid cell with a variable surface height and no internal faces between cells of
+/// the same liquid.
+fn emit_liquid(
+    out: &mut MeshData,
+    registry: &BlockRegistry,
+    id: BlockId,
+    cell: BlockPos,
+    origin: [f32; 3],
+    sample: &dyn Fn(BlockPos) -> (BlockId, u8),
+) {
+    let [fx, fy, fz] = origin;
+    let (above_id, _) = sample(cell.offset(0, 1, 0));
+    let above_same = above_id == id;
+    let (_, level) = sample(cell);
+    let surface = if above_same {
+        1.0
+    } else {
+        surface_fraction(level)
+    };
+
+    for face in &FACES {
+        let n = face.normal_offset;
+        let np = cell.offset(n[0], n[1], n[2]);
+        let (nid, nlevel) = sample(np);
+        if registry.is_opaque(nid) {
+            continue; // hidden behind a solid block
+        }
+        match n {
+            // top
+            [0, 1, 0] => {
+                if nid == id {
+                    continue; // water under water
+                }
+                emit_liquid_face(out, registry, id, face, fx, fy, fz, 0.0, surface);
+            }
+            // bottom
+            [0, -1, 0] => {
+                if nid == id {
+                    continue;
+                }
+                emit_liquid_face(out, registry, id, face, fx, fy, fz, 0.0, surface);
+            }
+            // sides: only the exposed strip above a neighbouring liquid's surface
+            _ => {
+                let bottom = if nid == id {
+                    let nabove_same = sample(np.offset(0, 1, 0)).0 == id;
+                    let nsurface = if nabove_same {
+                        1.0
+                    } else {
+                        surface_fraction(nlevel)
+                    };
+                    if nsurface >= surface {
+                        continue;
+                    }
+                    nsurface
+                } else {
+                    0.0
+                };
+                emit_liquid_face(out, registry, id, face, fx, fy, fz, bottom, surface);
+            }
+        }
+    }
+}
+
 fn output_mut<'a>(
     mesh: &'a mut Mesh,
     registry: &BlockRegistry,
@@ -277,6 +379,25 @@ pub fn mesh_chunk(chunk: &Chunk, registry: &BlockRegistry) -> Mesh {
                 }
                 let (fx, fy, fz) = (x as f32, y as f32, z as f32);
                 let cell = BlockPos::new(x as i32, y as i32, z as i32);
+                if registry.is_liquid(id) {
+                    let sample = |p: BlockPos| -> (BlockId, u8) {
+                        if in_bounds(p.x, p.y, p.z, s) {
+                            let (px, py, pz) = (p.x as usize, p.y as usize, p.z as usize);
+                            (chunk.get_block(px, py, pz), chunk.get_liquid(px, py, pz))
+                        } else {
+                            (AIR, 0)
+                        }
+                    };
+                    emit_liquid(
+                        &mut mesh.transparent,
+                        registry,
+                        id,
+                        cell,
+                        [fx, fy, fz],
+                        &sample,
+                    );
+                    continue;
+                }
                 // sampling for face culling + per-vertex AO; out-of-chunk = air
                 let sample = |p: BlockPos| -> bool {
                     in_bounds(p.x, p.y, p.z, s)
@@ -338,6 +459,22 @@ fn sample_snapshot(snap: &ChunkSnapshot, world_pos: BlockPos) -> crate::world::B
     }
 }
 
+fn sample_snapshot_liquid(snap: &ChunkSnapshot, world_pos: BlockPos) -> u8 {
+    let cp = world_pos.chunk_pos();
+    let chunk = if cp == snap.chunk_pos {
+        Some(&snap.chunk)
+    } else {
+        snap.neighbors.get(&cp)
+    };
+    match chunk {
+        Some(chunk) => {
+            let l = world_pos.local_pos();
+            chunk.get_liquid(l.x as usize, l.y as usize, l.z as usize)
+        }
+        None => 0,
+    }
+}
+
 /// Face-culled mesh in **world space**, culling across chunk boundaries, off-thread safe.
 pub fn mesh_chunk_snapshot(snap: &ChunkSnapshot, registry: &BlockRegistry) -> Mesh {
     let mut mesh = Mesh::default();
@@ -357,6 +494,20 @@ pub fn mesh_chunk_snapshot(snap: &ChunkSnapshot, registry: &BlockRegistry) -> Me
                 let wz = origin.z + z as i32;
                 let (fx, fy, fz) = (wx as f32, wy as f32, wz as f32);
                 let cell = BlockPos::new(wx, wy, wz);
+                if registry.is_liquid(id) {
+                    let sample = |p: BlockPos| -> (BlockId, u8) {
+                        (sample_snapshot(snap, p), sample_snapshot_liquid(snap, p))
+                    };
+                    emit_liquid(
+                        &mut mesh.transparent,
+                        registry,
+                        id,
+                        cell,
+                        [fx, fy, fz],
+                        &sample,
+                    );
+                    continue;
+                }
                 let sample = |p: BlockPos| -> bool { occludes(registry, sample_snapshot(snap, p)) };
                 for face in &FACES {
                     let np = BlockPos::new(
@@ -380,12 +531,16 @@ pub fn mesh_chunk_snapshot(snap: &ChunkSnapshot, registry: &BlockRegistry) -> Me
 mod tests {
     use super::*;
     use crate::world::BlockRegistry;
+    use crate::world::liquid::LIQUID_SOURCE;
 
     fn reg() -> BlockRegistry {
         BlockRegistry::with_defaults()
     }
     fn stone(r: &BlockRegistry) -> crate::world::BlockId {
         r.id_of("stone").unwrap()
+    }
+    fn water(r: &BlockRegistry) -> crate::world::BlockId {
+        r.id_of("water").unwrap()
     }
 
     #[test]
@@ -558,6 +713,92 @@ mod tests {
         }
     }
 
+    #[test]
+    fn water_is_rendered_in_transparent_pass_with_flat_source() {
+        let r = reg();
+        let mut c = Chunk::new();
+        c.set_block(0, 0, 0, water(&r));
+        c.set_liquid(0, 0, 0, LIQUID_SOURCE);
+        let m = mesh_chunk(&c, &r);
+        assert!(m.opaque.is_empty());
+        assert_eq!(m.transparent.face_count(), 6);
+        let top: Vec<&Vertex> = m
+            .transparent
+            .vertices
+            .iter()
+            .filter(|v| v.normal == [0.0, 1.0, 0.0])
+            .collect();
+        assert_eq!(top.len(), 4);
+        assert!(top.iter().all(|v| (v.position[1] - 1.0).abs() < 1e-6));
+    }
+
+    #[test]
+    fn flowing_water_surface_height_follows_level() {
+        let r = reg();
+        let mut c = Chunk::new();
+        c.set_block(0, 0, 0, water(&r));
+        c.set_liquid(0, 0, 0, 4); // half full
+        let m = mesh_chunk(&c, &r);
+        let top: Vec<&Vertex> = m
+            .transparent
+            .vertices
+            .iter()
+            .filter(|v| v.normal == [0.0, 1.0, 0.0])
+            .collect();
+        assert_eq!(top.len(), 4);
+        assert!(
+            top.iter().all(|v| (v.position[1] - 0.5).abs() < 1e-6),
+            "level 4 should be half height"
+        );
+    }
+
+    #[test]
+    fn stacked_water_culls_shared_top_and_bottom_faces() {
+        let r = reg();
+        let mut c = Chunk::new();
+        c.set_block(0, 0, 0, water(&r));
+        c.set_liquid(0, 0, 0, LIQUID_SOURCE);
+        c.set_block(0, 1, 0, water(&r));
+        c.set_liquid(0, 1, 0, LIQUID_SOURCE);
+        let m = mesh_chunk(&c, &r);
+        // Each block has 5 visible faces; the shared faces are gone (12 -> 10).
+        assert_eq!(m.transparent.face_count(), 10);
+        // No top face at the internal boundary y=1.
+        for v in &m.transparent.vertices {
+            if v.normal == [0.0, 1.0, 0.0] {
+                assert!(
+                    (v.position[1] - 1.0).abs() > 1e-6,
+                    "internal top face at y={}",
+                    v.position[1]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn adjacent_water_culls_shared_side_faces() {
+        let r = reg();
+        let mut c = Chunk::new();
+        c.set_block(0, 0, 0, water(&r));
+        c.set_liquid(0, 0, 0, LIQUID_SOURCE);
+        c.set_block(1, 0, 0, water(&r));
+        c.set_liquid(1, 0, 0, LIQUID_SOURCE);
+        let m = mesh_chunk(&c, &r);
+        assert_eq!(m.transparent.face_count(), 10);
+    }
+
+    #[test]
+    fn water_face_against_opaque_block_is_culled() {
+        let r = reg();
+        let mut c = Chunk::new();
+        c.set_block(0, 0, 0, water(&r));
+        c.set_liquid(0, 0, 0, LIQUID_SOURCE);
+        c.set_block(1, 0, 0, stone(&r));
+        let m = mesh_chunk(&c, &r);
+        // Water loses its +X face; the stone still renders its -X face in the opaque pass.
+        assert_eq!(m.transparent.face_count(), 5);
+    }
+
     // chunk-level still works
     #[test]
     fn cross_chunk_culling_snapshot() {
@@ -577,5 +818,25 @@ mod tests {
         c0.clear();
         // total = shell - (16*16) boundary faces on +X side
         assert!(m.opaque.face_count() < 6 * CHUNK_SIZE * CHUNK_SIZE);
+    }
+
+    #[test]
+    fn cross_chunk_water_culls_shared_face() {
+        let r = reg();
+        let w = water(&r);
+        let mut c0 = Chunk::new();
+        c0.set_block(15, 0, 0, w);
+        c0.set_liquid(15, 0, 0, LIQUID_SOURCE);
+        let mut c1 = Chunk::new();
+        c1.set_block(0, 0, 0, w);
+        c1.set_liquid(0, 0, 0, LIQUID_SOURCE);
+        let snap = ChunkSnapshot {
+            chunk_pos: ChunkPos::ZERO,
+            chunk: c0,
+            neighbors: HashMap::from([(ChunkPos::new(1, 0, 0), c1)]),
+        };
+        let m = mesh_chunk_snapshot(&snap, &r);
+        // Only the main chunk is meshed; the +X face is culled against the neighbour water.
+        assert_eq!(m.transparent.face_count(), 5);
     }
 }

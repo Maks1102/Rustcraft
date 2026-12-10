@@ -75,6 +75,31 @@ impl World {
         }
     }
 
+    /// Read a liquid level in world space. Unloaded chunks / non-liquid cells read `0`.
+    pub fn get_liquid(&self, pos: BlockPos) -> u8 {
+        let chunk_pos = pos.chunk_pos();
+        match self.chunks.get(&chunk_pos) {
+            Some(chunk) => {
+                let l = pos.local_pos();
+                chunk.get_liquid(l.x as usize, l.y as usize, l.z as usize)
+            }
+            None => 0,
+        }
+    }
+
+    /// Write a liquid level in world space. Returns `false` if the chunk isn't loaded.
+    pub fn set_liquid(&mut self, pos: BlockPos, level: u8) -> bool {
+        let chunk_pos = pos.chunk_pos();
+        match self.chunks.get_mut(&chunk_pos) {
+            Some(chunk) => {
+                let l = pos.local_pos();
+                chunk.set_liquid(l.x as usize, l.y as usize, l.z as usize, level);
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Which chunk `pos` is in. Convenience.
     pub fn chunk_pos_of(pos: BlockPos) -> ChunkPos {
         pos.chunk_pos()
@@ -137,6 +162,18 @@ mod tests {
     fn set_block_unloaded_returns_false() {
         let mut w = World::new();
         assert!(!w.set_block(BlockPos::new(0, 0, 0), 1));
+    }
+
+    #[test]
+    fn liquid_get_set_roundtrip_and_unloaded_default() {
+        let mut w = World::new();
+        let p = BlockPos::new(3, 4, 5);
+        assert_eq!(w.get_liquid(p), 0);
+        assert!(!w.set_liquid(p, 7));
+        w.insert_chunk(ChunkPos::new(0, 0, 0), Chunk::new());
+        assert!(w.set_liquid(p, 7));
+        assert_eq!(w.get_liquid(p), 7);
+        assert_eq!(w.get_liquid(BlockPos::new(3, 4, 6)), 0);
     }
 
     #[test]

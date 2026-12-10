@@ -63,5 +63,9 @@ If you use the **`x86_64-pc-windows-gnu`** toolchain instead, `dlltool` needs a 
     drag/drop (LMB whole stack, RMB half/one, Shift quick-move), 2×2 crafting with result slot,
     aspect-correct pixel layout.
 - **Stage 11:** survival basics (health, hunger, damage, drops, respawn) ✅
+- **Stage 12:** liquids & swimming ✅
+  - Flowing water with per-cell levels (sources, falling columns, 7-block lateral spread),
+    sea-level worldgen, variable-height water meshing, and a version-2 save format that still
+    reads v1. In water: slower movement, jump swims up, sneak dives, and fall damage is reset.
 
 

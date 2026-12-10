@@ -34,6 +34,22 @@ pub const MOUSE_SENSITIVITY: f32 = 0.0025;
 /// Max pitch (straight up/down minus epsilon).
 pub const MAX_PITCH: f32 = std::f32::consts::FRAC_PI_2 - 0.01;
 
+// --- swimming ---
+/// Horizontal speed multiplier while a liquid overlaps the player.
+pub const WATER_MOVE_MULTIPLIER: f32 = 0.55;
+/// Fraction of normal gravity applied in liquid.
+pub const WATER_GRAVITY_SCALE: f32 = 0.22;
+/// Swim acceleration from jump (up) / sneak (down), blocks/sec².
+pub const SWIM_ACCEL: f32 = 16.0;
+/// Maximum upward swim speed, blocks/sec.
+pub const SWIM_MAX_UP: f32 = 4.0;
+/// Maximum downward dive speed, blocks/sec.
+pub const SWIM_MAX_DOWN: f32 = 3.5;
+/// Maximum passive sink speed, blocks/sec.
+pub const SWIM_MAX_SINK: f32 = 1.6;
+/// Water drag per second when not actively swimming.
+pub const WATER_DRAG: f32 = 3.0;
+
 const EPSILON: f32 = 1e-3;
 
 /// Per-frame movement intent.
@@ -50,6 +66,8 @@ pub struct Input {
 
 /// `is_solid(world_block_pos) -> bool`.
 pub type IsSolid<'a> = dyn Fn(BlockPos) -> bool + 'a;
+/// `is_liquid(world_block_pos) -> bool`.
+pub type IsLiquid<'a> = dyn Fn(BlockPos) -> bool + 'a;
 
 #[derive(Clone, Debug)]
 pub struct Player {
@@ -125,8 +143,9 @@ impl Player {
         )
     }
 
-    /// Does the AABB at `p` overlap any solid voxel? `EPSILON` shrinks to allow touching faces.
-    fn collides_at(&self, p: Vec3, is_solid: &IsSolid) -> bool {
+    /// Does the AABB at `p` overlap any voxel matching `pred`? `EPSILON` shrinks the box so
+    /// merely touching a face doesn't count.
+    fn any_voxel(&self, p: Vec3, pred: &dyn Fn(BlockPos) -> bool) -> bool {
         let (min, max) = self.aabb(p);
         let min = min + Vec3::splat(EPSILON);
         let max = max - Vec3::splat(EPSILON);
@@ -141,13 +160,24 @@ impl Player {
         for by in y0..=y1 {
             for bz in z0..=z1 {
                 for bx in x0..=x1 {
-                    if is_solid(BlockPos::new(bx, by, bz)) {
+                    if pred(BlockPos::new(bx, by, bz)) {
                         return true;
                     }
                 }
             }
         }
         false
+    }
+
+    /// Does the AABB at `p` overlap any solid voxel?
+    fn collides_at(&self, p: Vec3, is_solid: &IsSolid) -> bool {
+        self.any_voxel(p, is_solid)
+    }
+
+    /// Does the player's current AABB overlap any liquid voxel? (Used for swimming + fall
+    /// damage/water-landing checks.)
+    pub fn overlaps_liquid(&self, is_liquid: &IsLiquid) -> bool {
+        self.any_voxel(self.position, is_liquid)
     }
 
     /// Move `delta` on one axis with collision. `axis`: 0=X,1=Y,2=Z. Returns `true` if blocked.
@@ -195,10 +225,27 @@ impl Player {
     }
 
     /// Frame-rate-independent update. `dt` seconds. `is_solid` queries world voxels.
+    ///
+    /// Convenience wrapper for land-only callers/tests; the game uses
+    /// [`update_with_liquid`](Self::update_with_liquid).
     pub fn update(&mut self, dt: f32, input: &Input, is_solid: &IsSolid) {
+        self.update_with_liquid(dt, input, is_solid, &|_: BlockPos| false);
+    }
+
+    /// Update with swimming: liquid slows movement, reduces gravity, and lets jump/sneak swim
+    /// up/down. `is_liquid` queries liquid voxels.
+    pub fn update_with_liquid(
+        &mut self,
+        dt: f32,
+        input: &Input,
+        is_solid: &IsSolid,
+        is_liquid: &IsLiquid,
+    ) {
         if dt <= 0.0 {
             return;
         }
+
+        let in_liquid = self.overlaps_liquid(is_liquid);
 
         // --- desired horizontal velocity from WASD, relative to yaw ---
         let mut move_dir = Vec3::ZERO;
@@ -215,13 +262,16 @@ impl Player {
             move_dir -= self.right();
         }
         // sneak slows + edge-safe; sprint speeds (sneak wins if both)
-        let speed = if input.sneak {
+        let mut speed = if input.sneak {
             WALK_SPEED * SNEAK_MULTIPLIER
         } else if input.sprint {
             WALK_SPEED * SPRINT_MULTIPLIER
         } else {
             WALK_SPEED
         };
+        if in_liquid && !self.flying {
+            speed *= WATER_MOVE_MULTIPLIER;
+        }
         let move_dir = move_dir.normalize_or_zero();
 
         // horizontal velocity (Y handled analytically below)
@@ -237,8 +287,10 @@ impl Player {
         let dx = self.velocity.x * dt;
         let dz = self.velocity.z * dt;
 
-        // sneaking on the ground: can't step off a ledge (must stay supported)
+        // sneaking on the ground: can't step off a ledge (must stay supported). In liquid,
+        // sneak means "dive", so ledge safety is off there.
         let sneaking_on_ground = !self.flying
+            && !in_liquid
             && input.sneak
             && (self.on_ground || self.ground_below(self.position, is_solid));
 
@@ -250,9 +302,23 @@ impl Player {
             self.velocity.z = 0.0;
         }
 
-        // --- Y: analytic gravity displacement (exact => frame-rate independent) ---
+        // --- Y: flying, swimming, or analytic gravity displacement ---
         let dy = if self.flying {
             self.velocity.y * dt
+        } else if in_liquid {
+            // Buoyancy: weak gravity, active jump/sneak swimming, passive drag.
+            let mut vy = self.velocity.y - GRAVITY * WATER_GRAVITY_SCALE * dt;
+            if input.jump {
+                vy = (vy + SWIM_ACCEL * dt).min(SWIM_MAX_UP);
+            } else if input.sneak {
+                vy = (vy - SWIM_ACCEL * dt).max(-SWIM_MAX_DOWN);
+            } else {
+                vy *= (1.0 - WATER_DRAG * dt).clamp(0.0, 1.0);
+                vy = vy.clamp(-SWIM_MAX_SINK, SWIM_MAX_UP);
+            }
+            vy = vy.clamp(-SWIM_MAX_DOWN, SWIM_MAX_UP);
+            self.velocity.y = vy;
+            vy * dt
         } else {
             let jumping = input.jump && self.on_ground;
             let vy0 = if jumping {
@@ -762,6 +828,121 @@ mod tests {
         assert!(
             p.position.x + PLAYER_WIDTH * 0.5 > 1.0 - 1e-3 || !p.on_ground,
             "should not be held on ledge"
+        );
+    }
+
+    // --- swimming ---
+
+    fn liquid() -> impl Fn(BlockPos) -> bool {
+        |_: BlockPos| true
+    }
+
+    #[test]
+    fn jump_swims_up_in_liquid() {
+        let mut p = Player::new(Vec3::new(0.5, 100.0, 0.5));
+        let y0 = p.position.y;
+        p.update_with_liquid(
+            1.0 / 60.0,
+            &Input {
+                jump: true,
+                ..Default::default()
+            },
+            &air(),
+            &liquid(),
+        );
+        assert!(p.velocity.y > 0.0, "jump should swim upward");
+        assert!(p.position.y > y0, "should rise");
+    }
+
+    #[test]
+    fn sinks_slowly_in_liquid_without_input() {
+        let mut wet = Player::new(Vec3::new(0.5, 100.0, 0.5));
+        let mut dry = Player::new(Vec3::new(0.5, 100.0, 0.5));
+        let y0 = wet.position.y;
+        wet.update_with_liquid(1.0 / 60.0, &Input::default(), &air(), &liquid());
+        dry.update(1.0 / 60.0, &Input::default(), &air());
+        let wet_fall = y0 - wet.position.y;
+        let dry_fall = y0 - dry.position.y;
+        assert!(wet_fall > 0.0, "should sink slowly");
+        assert!(
+            wet_fall < dry_fall,
+            "liquid should slow the fall: wet={wet_fall} dry={dry_fall}"
+        );
+    }
+
+    #[test]
+    fn sneak_dives_down_in_liquid() {
+        let mut p = Player::new(Vec3::new(0.5, 100.0, 0.5));
+        let y0 = p.position.y;
+        p.update_with_liquid(
+            1.0 / 60.0,
+            &Input {
+                sneak: true,
+                ..Default::default()
+            },
+            &air(),
+            &liquid(),
+        );
+        assert!(p.velocity.y < 0.0, "sneak should dive");
+        assert!(p.position.y < y0);
+    }
+
+    #[test]
+    fn liquid_slows_horizontal_movement() {
+        let input = Input {
+            forward: true,
+            ..Default::default()
+        };
+        let mut wet = Player::new(Vec3::new(0.0, 100.0, 0.0));
+        let mut dry = Player::new(Vec3::new(0.0, 100.0, 0.0));
+        wet.update_with_liquid(0.1, &input, &air(), &liquid());
+        dry.update(0.1, &input, &air());
+        assert!(
+            (-wet.position.z) < (-dry.position.z),
+            "swimming should be slower: wet={} dry={}",
+            -wet.position.z,
+            -dry.position.z
+        );
+    }
+
+    #[test]
+    fn overlaps_liquid_checks_player_box() {
+        let p = Player::new(Vec3::new(0.5, 0.0, 0.5));
+        // liquid only at the player's head cell
+        let head = |b: BlockPos| b == BlockPos::new(0, 1, 0);
+        assert!(p.overlaps_liquid(&head));
+        // liquid two blocks away
+        let far = |b: BlockPos| b == BlockPos::new(5, 0, 0);
+        assert!(!p.overlaps_liquid(&far));
+    }
+
+    #[test]
+    fn liquid_disables_sneak_ledge_safety() {
+        // A one-block platform surrounded by liquid: sneaking should still let us walk off
+        // rather than clamping to the platform like it does on land.
+        let platform = |p: BlockPos| p.y < 0 && p.x == 0 && p.z == 0;
+        let everywhere_liquid = |_: BlockPos| true;
+        let mut p = Player::new(Vec3::new(0.5, 0.0, 0.5));
+        for _ in 0..30 {
+            p.update_with_liquid(1.0 / 60.0, &Input::default(), &platform, &everywhere_liquid);
+        }
+        for _ in 0..90 {
+            p.update_with_liquid(
+                1.0 / 60.0,
+                &Input {
+                    sneak: true,
+                    right: true,
+                    ..Default::default()
+                },
+                &platform,
+                &everywhere_liquid,
+            );
+        }
+        // On land, sneak ledge-safety would hold us over the single platform block.
+        assert!(
+            p.position.x > 1.5,
+            "sneak should not clamp to the ledge in liquid (x={})",
+            p.position.x
         );
     }
 }
