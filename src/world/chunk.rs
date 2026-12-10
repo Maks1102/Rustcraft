@@ -2,14 +2,18 @@
 
 use super::block::{AIR, BlockId};
 use super::coords::{CHUNK_SIZE, CHUNK_VOLUME, LocalPos};
+use super::liquid::{LIQUID_SOURCE, NO_LIQUID};
 
-/// A cubic 16×16×16 voxel grid. Stores only block ids; its world location (a
-/// [`crate::world::ChunkPos`]) is owned by the world, not the chunk.
+/// A cubic 16×16×16 voxel grid. Stores block ids plus a per-cell **liquid level**; its world
+/// location (a [`crate::world::ChunkPos`]) is owned by the world, not the chunk.
 ///
 /// Indexing is [`LocalPos::index`]: `x + y*16 + z*16*16`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Chunk {
     blocks: Box<[BlockId; CHUNK_VOLUME]>,
+    /// Liquid level per cell; meaningful only where the block is a liquid. See
+    /// [`crate::world::liquid`].
+    liquids: Box<[u8; CHUNK_VOLUME]>,
 }
 
 impl Chunk {
@@ -17,13 +21,15 @@ impl Chunk {
     pub fn new() -> Self {
         Self {
             blocks: Box::new([AIR; CHUNK_VOLUME]),
+            liquids: Box::new([NO_LIQUID; CHUNK_VOLUME]),
         }
     }
 
-    /// A chunk full of a single block kind.
+    /// A chunk full of a single block kind (with no liquid levels).
     pub fn filled(block: BlockId) -> Self {
         Self {
             blocks: Box::new([block; CHUNK_VOLUME]),
+            liquids: Box::new([NO_LIQUID; CHUNK_VOLUME]),
         }
     }
 
@@ -31,6 +37,18 @@ impl Chunk {
     pub fn from_blocks(blocks: [BlockId; CHUNK_VOLUME]) -> Self {
         Self {
             blocks: Box::new(blocks),
+            liquids: Box::new([NO_LIQUID; CHUNK_VOLUME]),
+        }
+    }
+
+    /// Build a chunk from block ids **and** their liquid levels.
+    pub fn from_blocks_and_liquids(
+        blocks: [BlockId; CHUNK_VOLUME],
+        liquids: [u8; CHUNK_VOLUME],
+    ) -> Self {
+        Self {
+            blocks: Box::new(blocks),
+            liquids: Box::new(liquids),
         }
     }
 
@@ -77,6 +95,53 @@ impl Chunk {
         }
     }
 
+    /// Liquid level at local `(x, y, z)`. `0` = no liquid. See [`crate::world::liquid`].
+    ///
+    /// # Panics
+    /// If any coordinate is `>= CHUNK_SIZE`.
+    pub fn get_liquid(&self, x: usize, y: usize, z: usize) -> u8 {
+        self.liquids[Self::index(x, y, z)]
+    }
+
+    /// Write the liquid level at local `(x, y, z)`.
+    ///
+    /// # Panics
+    /// If any coordinate is `>= CHUNK_SIZE`.
+    pub fn set_liquid(&mut self, x: usize, y: usize, z: usize, level: u8) {
+        let i = Self::index(x, y, z);
+        self.liquids[i] = level;
+    }
+
+    /// Non-panicking liquid read; `None` if out of bounds.
+    pub fn try_get_liquid(&self, x: usize, y: usize, z: usize) -> Option<u8> {
+        self.liquids.get(Self::index_opt(x, y, z)?).copied()
+    }
+
+    /// Non-panicking liquid write; `false` if out of bounds.
+    pub fn try_set_liquid(&mut self, x: usize, y: usize, z: usize, level: u8) -> bool {
+        match Self::index_opt(x, y, z) {
+            Some(i) => {
+                self.liquids[i] = level;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Make legacy/loaded liquid data consistent: liquid blocks with level `0` become sources,
+    /// non-liquid blocks get level `0`.
+    pub fn normalize_liquids(&mut self, is_liquid: impl Fn(BlockId) -> bool) {
+        for i in 0..CHUNK_VOLUME {
+            if is_liquid(self.blocks[i]) {
+                if self.liquids[i] == NO_LIQUID {
+                    self.liquids[i] = LIQUID_SOURCE;
+                }
+            } else {
+                self.liquids[i] = NO_LIQUID;
+            }
+        }
+    }
+
     /// Is the whole chunk `AIR`?
     pub fn is_empty(&self) -> bool {
         self.blocks.iter().all(|&b| b == AIR)
@@ -92,14 +157,21 @@ impl Chunk {
         &self.blocks[..]
     }
 
-    /// Set every cell to `AIR`.
-    pub fn clear(&mut self) {
-        self.blocks.fill(AIR);
+    /// Raw liquid-level array, in [`LocalPos::index`] order. `CHUNK_VOLUME` entries.
+    pub fn liquids(&self) -> &[u8] {
+        &self.liquids[..]
     }
 
-    /// Set every cell to `block`.
+    /// Set every cell to `AIR` (and clear liquid levels).
+    pub fn clear(&mut self) {
+        self.blocks.fill(AIR);
+        self.liquids.fill(NO_LIQUID);
+    }
+
+    /// Set every cell to `block` (and clear liquid levels).
     pub fn fill(&mut self, block: BlockId) {
         self.blocks.fill(block);
+        self.liquids.fill(NO_LIQUID);
     }
 
     fn index(x: usize, y: usize, z: usize) -> usize {
@@ -259,5 +331,51 @@ mod tests {
         c.set_block(1, 2, 3, 9);
         let copy = c.clone();
         assert_eq!(copy.get_block(1, 2, 3), 9);
+    }
+
+    #[test]
+    fn liquid_levels_roundtrip_and_are_independent() {
+        let mut c = Chunk::new();
+        assert_eq!(c.get_liquid(1, 2, 3), NO_LIQUID);
+        c.set_liquid(1, 2, 3, 7);
+        assert_eq!(c.get_liquid(1, 2, 3), 7);
+        assert_eq!(c.get_liquid(1, 2, 4), NO_LIQUID);
+        assert_eq!(c.liquids().len(), CHUNK_VOLUME);
+        assert!(c.try_set_liquid(0, 0, 0, 3));
+        assert_eq!(c.try_get_liquid(0, 0, 0), Some(3));
+        assert!(!c.try_set_liquid(0, 0, 99, 3));
+    }
+
+    #[test]
+    fn from_blocks_and_liquids_keeps_both() {
+        let mut blocks = [AIR; CHUNK_VOLUME];
+        let mut liquids = [NO_LIQUID; CHUNK_VOLUME];
+        blocks[0] = 5;
+        liquids[0] = 8;
+        let c = Chunk::from_blocks_and_liquids(blocks, liquids);
+        assert_eq!(c.get_block(0, 0, 0), 5);
+        assert_eq!(c.get_liquid(0, 0, 0), 8);
+    }
+
+    #[test]
+    fn normalize_liquids_fills_sources_and_clears_solids() {
+        let mut blocks = [AIR; CHUNK_VOLUME];
+        let mut liquids = [NO_LIQUID; CHUNK_VOLUME];
+        blocks[0] = 5; // "water"
+        liquids[0] = NO_LIQUID; // legacy: unspecified
+        blocks[1] = 9; // "stone"
+        liquids[1] = 4; // stale level should be cleared
+        let mut c = Chunk::from_blocks_and_liquids(blocks, liquids);
+        c.normalize_liquids(|id| id == 5);
+        assert_eq!(c.get_liquid(0, 0, 0), LIQUID_SOURCE);
+        assert_eq!(c.get_liquid(1, 0, 0), NO_LIQUID);
+    }
+
+    #[test]
+    fn clear_clears_liquids_too() {
+        let mut c = Chunk::new();
+        c.set_liquid(2, 2, 2, 6);
+        c.clear();
+        assert_eq!(c.get_liquid(2, 2, 2), NO_LIQUID);
     }
 }

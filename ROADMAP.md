@@ -76,13 +76,18 @@ assets/
       UI revision: hotbar and inventory share slots; textured isometric icons, drag/drop,
       shift quick-move, 2×2 crafting + result, aspect-correct pixel layout (`src/ui.rs`).
 - [x] **Stage 11 — Survival basics.** Health, damage, hunger, block drops, respawn.
+- [x] **Stage 12 — Liquids & swimming.** Per-cell liquid levels, queue-driven water flow
+      (down first, then decaying lateral spread), source/falling columns, variable-height water
+      surfaces with cross-chunk face culling, sea-level worldgen, liquid-aware saves (format v2,
+      v1 still readable). Swimming: reduced gravity/speed, jump = swim up, sneak = dive, water
+      cancels fall damage.
 
 ### Phase D — Polish
 
-- [ ] **Stage 12 — Performance.** Greedy meshing, frustum culling, chunk remesh debouncing,
+- [ ] **Stage 13 — Performance.** Greedy meshing, frustum culling, chunk remesh debouncing,
       render stats/overlay, profiling.
-- [ ] **Stage 13 — Audio.** Block sounds, ambient music.
-- [ ] **Stage 14 — Multiplayer (stretch).** Server-authoritative, chunk sync, simple protocol.
+- [ ] **Stage 14 — Audio.** Block sounds, ambient music.
+- [ ] **Stage 15 — Multiplayer (stretch).** Server-authoritative, chunk sync, simple protocol.
 
 ## Non-goals (for now)
 

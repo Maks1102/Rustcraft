@@ -142,10 +142,11 @@ impl ApplicationHandler for App {
                     ChunkManager::new(registry, WORLD_SEED, RENDER_DISTANCE)
                 };
 
-                // Spawn the player standing on the generated terrain.
+                // Spawn the player standing on the generated terrain (or above the sea).
                 let seed = manager.seed();
                 let ground = rustcraft::worldgen::terrain_height(0, 0, seed) as f32;
-                let spawn = glam::Vec3::new(0.5, ground + 2.0, 0.5);
+                let spawn_y = ground.max(rustcraft::worldgen::SEA_LEVEL as f32) + 2.0;
+                let spawn = glam::Vec3::new(0.5, spawn_y, 0.5);
                 self.player = Player::new(spawn);
                 self.survival = Survival::new(spawn);
 
@@ -242,19 +243,30 @@ impl ApplicationHandler for App {
                 pre.z.floor() as i32,
             );
             chunks.update(viewer);
+            // --- advance liquid flow (waterfalls, spreading water) ---
+            chunks.update_fluids(dt);
 
-            // --- player update (collision + sneaking read the loaded world); frozen while a
-            // menu/screen is open ---
+            // --- player update (collision + sneaking + swimming read the loaded world);
+            // frozen while a menu/screen is open ---
             let ui_open = self.paused || self.screen.open;
-            let is_solid = |p: BlockPos| chunks.registry().is_solid(chunks.world().get_block(p));
+            let mut in_liquid = false;
             if !ui_open {
-                self.player.update(dt, &input, &is_solid);
+                let is_solid =
+                    |p: BlockPos| chunks.registry().is_solid(chunks.world().get_block(p));
+                let is_liquid =
+                    |p: BlockPos| chunks.registry().is_liquid(chunks.world().get_block(p));
+                self.player
+                    .update_with_liquid(dt, &input, &is_solid, &is_liquid);
+                in_liquid = self.player.overlaps_liquid(&is_liquid);
             }
 
             // --- stage 11: fall damage + hunger/regen/starvation + respawn (frozen when a
             // screen is open) ---
             if !ui_open && !self.player.flying {
-                if self.player.on_ground {
+                if in_liquid {
+                    // Entering water cancels an in-progress fall.
+                    self.fall_peak = None;
+                } else if self.player.on_ground {
                     if let Some(peak) = self.fall_peak.take() {
                         let fall = peak - self.player.position.y;
                         if fall > 0.0 {
@@ -730,10 +742,7 @@ impl App {
                 let block = stack.block;
                 // don't place air, don't place inside the player; only consume the item if
                 // placement actually succeeds (chunk is loaded).
-                if block != AIR
-                    && !self.player.occupies(place)
-                    && chunks.set_block(place, block)
-                {
+                if block != AIR && !self.player.occupies(place) && chunks.set_block(place, block) {
                     self.inventory.take_from(slot, 1);
                 }
             }
@@ -785,6 +794,7 @@ impl App {
             ("gravel", 8),
             ("leaves", 8),
             ("glass", 4),
+            ("water", 8),
         ];
         for &(name, count) in KIT {
             if let Some(id) = self.registry.id_of(name) {
@@ -863,6 +873,7 @@ impl App {
                 "",
                 "WASD MOVE   MOUSE LOOK   SPACE JUMP",
                 "SHIFT SNEAK   CTRL SPRINT   F FLY",
+                "IN WATER: SPACE SWIM UP / SHIFT DIVE",
                 "LMB BREAK   RMB PLACE   1-9 HOTBAR",
                 "E INVENTORY   C CRAFT",
                 "R RESPAWN   G EAT   T DAY-NIGHT",

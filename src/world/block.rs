@@ -49,6 +49,9 @@ pub struct Block {
     pub opaque: bool,
     /// Can placing a block replace this one (without breaking it first)? Air/water/foliage.
     pub replaceable: bool,
+    /// Is this a fluid? Fluids flow, do not collide, render with a variable surface height and
+    /// use the per-cell liquid level array (see [`crate::world::liquid`]).
+    pub liquid: bool,
     /// What breaking this block drops. `None` = default (itself); air drops nothing.
     pub drop: Option<BlockId>,
     /// Flat fallback colour (linear RGB), and basis for the procedural atlas tile.
@@ -65,6 +68,7 @@ impl Block {
             solid: true,
             opaque: true,
             replaceable: false,
+            liquid: false,
             color: [0.62, 0.62, 0.62],
             tiles: FaceTextures::all(0),
             drop: None,
@@ -78,6 +82,7 @@ impl Block {
             solid: false,
             opaque: false,
             replaceable: true,
+            liquid: false,
             color: [1.0, 1.0, 1.0],
             tiles: FaceTextures::all(0),
             drop: None,

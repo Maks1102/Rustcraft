@@ -111,8 +111,21 @@ impl Renderer {
         surface.configure(&device, &config);
 
         let color_format = config.format;
-        let opaque_pipeline = create_voxel_pipeline(&device, color_format, false);
-        let transparent_pipeline = create_voxel_pipeline(&device, color_format, true);
+        // wgpu 30: bind-group layouts obtained from a pipeline are exclusive to that pipeline,
+        // so create the voxel layouts explicitly and share one pipeline layout between the
+        // opaque and transparent passes.
+        let camera_layout = create_voxel_camera_layout(&device);
+        let voxel_atlas_layout = create_atlas_layout(&device, "voxel-atlas-layout");
+        let voxel_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("voxel-pl"),
+                bind_group_layouts: &[Some(&camera_layout), Some(&voxel_atlas_layout)],
+                immediate_size: 0,
+            });
+        let opaque_pipeline =
+            create_voxel_pipeline(&device, color_format, false, &voxel_pipeline_layout);
+        let transparent_pipeline =
+            create_voxel_pipeline(&device, color_format, true, &voxel_pipeline_layout);
 
         // camera + light uniforms (group 0)
         let mut camera = Camera::default();
@@ -128,7 +141,6 @@ impl Renderer {
             contents: bytemuck::bytes_of(&light),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
-        let camera_layout = opaque_pipeline.get_bind_group_layout(0);
         let camera_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("camera-bind-group"),
             layout: &camera_layout,
@@ -206,18 +218,13 @@ impl Renderer {
         });
 
         // screen-space UI pipeline (samples the same atlas for block icons)
-        let ui_atlas_layout = create_ui_atlas_layout(&device);
+        let ui_atlas_layout = create_atlas_layout(&device, "ui-atlas-layout");
         let ui_pipeline = create_ui_pipeline(&device, color_format, &ui_atlas_layout);
 
         // procedural texture atlas
         let registry = rustcraft::world::BlockRegistry::with_defaults();
         let atlas = rustcraft::texture::build_atlas(&registry);
-        let atlas_bind_group = create_atlas_bind_group(
-            &device,
-            &queue,
-            &atlas,
-            opaque_pipeline.get_bind_group_layout(1),
-        );
+        let atlas_bind_group = create_atlas_bind_group(&device, &queue, &atlas, voxel_atlas_layout);
         let ui_atlas_bind_group = create_atlas_bind_group(&device, &queue, &atlas, ui_atlas_layout);
 
         let depth_view = create_depth_view(&device, width, height);
@@ -336,7 +343,8 @@ impl Renderer {
         }
         self.surface.configure(&self.device, &self.config);
         self.depth_view = create_depth_view(&self.device, self.config.width, self.config.height);
-        self.camera.set_aspect(self.config.width, self.config.height);
+        self.camera
+            .set_aspect(self.config.width, self.config.height);
     }
 
     pub fn render(&mut self) {
@@ -476,8 +484,7 @@ impl Renderer {
                 });
             self.ui_buffer_size = bytes.len();
         } else if !bytes.is_empty() {
-            self.queue
-                .write_buffer(&self.ui_buffer, 0, bytes);
+            self.queue.write_buffer(&self.ui_buffer, 0, bytes);
         }
         self.ui_verts = verts;
     }
@@ -569,11 +576,40 @@ impl LightUniform {
     }
 }
 
-/// Atlas layout for the UI pipeline. Must be created independently: wgpu 30 bind-group layouts
-/// obtained from a pipeline are exclusive to that pipeline.
-fn create_ui_atlas_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+/// Camera/light uniform layout shared by both voxel pipelines (group 0).
+fn create_voxel_camera_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
     device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some("ui-atlas-layout"),
+        label: Some("voxel-camera-layout"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+        ],
+    })
+}
+
+/// Atlas layout (texture + sampler). Must be created independently per pipeline: wgpu 30
+/// bind-group layouts obtained from a pipeline are exclusive to that pipeline.
+fn create_atlas_layout(device: &wgpu::Device, label: &str) -> wgpu::BindGroupLayout {
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some(label),
         entries: &[
             wgpu::BindGroupLayoutEntry {
                 binding: 0,
@@ -675,6 +711,7 @@ fn create_voxel_pipeline(
     device: &wgpu::Device,
     color_format: wgpu::TextureFormat,
     transparent: bool,
+    layout: &wgpu::PipelineLayout,
 ) -> wgpu::RenderPipeline {
     let shader = device.create_shader_module(wgpu::include_wgsl!("voxel.wgsl"));
 
@@ -691,7 +728,7 @@ fn create_voxel_pipeline(
         } else {
             "voxel-pipeline-opaque"
         }),
-        layout: None, // derived from the shader
+        layout: Some(layout), // shared explicit layout (no exclusive auto layout)
         vertex: wgpu::VertexState {
             module: &shader,
             entry_point: Some("vs_main"),
@@ -895,13 +932,31 @@ mod tests {
             let h = 64u32;
             let format = wgpu::TextureFormat::Rgba8Unorm;
 
-            let pipeline = create_voxel_pipeline(&device, format, false);
+            // Both voxel pipelines must share one explicit layout (wgpu 30 exclusivity).
+            let camera_layout = create_voxel_camera_layout(&device);
+            let atlas_layout = create_atlas_layout(&device, "render-test-atlas-layout");
+            let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("render-test-pl"),
+                bind_group_layouts: &[Some(&camera_layout), Some(&atlas_layout)],
+                immediate_size: 0,
+            });
+            let pipeline = create_voxel_pipeline(&device, format, false, &pipeline_layout);
+            let transparent_pipeline =
+                create_voxel_pipeline(&device, format, true, &pipeline_layout);
 
             // mesh a solid chunk
             let registry = BlockRegistry::with_defaults();
             let stone = registry.id_of("stone").unwrap();
             let mesh = mesh_chunk(&Chunk::filled(stone), &registry);
             assert!(!mesh.is_empty());
+
+            // A water cell exercises the transparent pipeline with the same bind groups.
+            let water = registry.id_of("water").unwrap();
+            let mut wc = Chunk::new();
+            wc.set_block(0, 0, 0, water);
+            wc.set_liquid(0, 0, 0, rustcraft::world::liquid::LIQUID_SOURCE);
+            let water_mesh = mesh_chunk(&wc, &registry);
+            assert!(!water_mesh.transparent.is_empty());
 
             let mut camera = Camera::default();
             camera.set_aspect(w, h);
@@ -915,10 +970,9 @@ mod tests {
                 contents: bytemuck::bytes_of(&LightUniform::default_for(&camera, w, h)),
                 usage: wgpu::BufferUsages::UNIFORM,
             });
-            let bgl = pipeline.get_bind_group_layout(0);
             let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("camera"),
-                layout: &bgl,
+                layout: &camera_layout,
                 entries: &[
                     wgpu::BindGroupEntry {
                         binding: 0,
@@ -939,6 +993,16 @@ mod tests {
             let ib = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("i"),
                 contents: bytemuck::cast_slice(&mesh.opaque.indices),
+                usage: wgpu::BufferUsages::INDEX,
+            });
+            let wvb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("wv"),
+                contents: bytemuck::cast_slice(&water_mesh.transparent.vertices),
+                usage: wgpu::BufferUsages::VERTEX,
+            });
+            let wib = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("wi"),
+                contents: bytemuck::cast_slice(&water_mesh.transparent.indices),
                 usage: wgpu::BufferUsages::INDEX,
             });
 
@@ -987,16 +1051,20 @@ mod tests {
                 pass.set_bind_group(0, &bind_group, &[]);
                 // stage-7 atlas
                 let atlas = rustcraft::texture::build_atlas(&registry);
-                let atlas_bg = create_atlas_bind_group(
-                    &device,
-                    &queue,
-                    &atlas,
-                    pipeline.get_bind_group_layout(1),
-                );
+                let atlas_bg = create_atlas_bind_group(&device, &queue, &atlas, atlas_layout);
                 pass.set_bind_group(1, &atlas_bg, &[]);
                 pass.set_vertex_buffer(0, vb.slice(..));
                 pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..mesh.opaque.indices.len() as u32, 0, 0..1);
+
+                // Transparent pipeline shares the same layouts/bind groups. This is the
+                // wgpu-30 exclusivity regression: it must not panic with a validation error.
+                pass.set_pipeline(&transparent_pipeline);
+                pass.set_bind_group(0, &bind_group, &[]);
+                pass.set_bind_group(1, &atlas_bg, &[]);
+                pass.set_vertex_buffer(0, wvb.slice(..));
+                pass.set_index_buffer(wib.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..water_mesh.transparent.indices.len() as u32, 0, 0..1);
             }
 
             let bpp = 4u32;
@@ -1086,7 +1154,7 @@ mod tests {
             let (w, h) = (32u32, 32u32);
             let format = wgpu::TextureFormat::Rgba8Unorm;
             // UI samples the atlas through its own (pipeline-exclusive) layout.
-            let atlas_layout = create_ui_atlas_layout(&device);
+            let atlas_layout = create_atlas_layout(&device, "ui-test-atlas-layout");
             let pipeline = create_ui_pipeline(&device, format, &atlas_layout);
             let registry = rustcraft::world::BlockRegistry::with_defaults();
             let atlas = rustcraft::texture::build_atlas(&registry);

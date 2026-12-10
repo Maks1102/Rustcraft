@@ -3,8 +3,10 @@
 //!
 //! Simple 2D **value noise + fractal Brownian motion** for a heightmap; columns are filled
 //! solid below `height`, with grass on top, dirt just under it, stone below, bedrock at `y=0`.
-//! No caves/water/trees yet — those can layer on top later without changing this contract.
+//! Valleys below [`SEA_LEVEL`] are filled with source water. No caves/trees yet — those can
+//! layer on top later without changing this contract.
 
+use crate::world::liquid::LIQUID_SOURCE;
 use crate::world::{AIR, BlockId, BlockRegistry, CHUNK_SIZE, Chunk, ChunkPos};
 
 /// Base surface height (in blocks).
@@ -15,6 +17,8 @@ pub const HEIGHT_AMPLITUDE: f32 = 14.0;
 pub const NOISE_SCALE: f32 = 48.0;
 /// FBM octaves.
 pub const OCTAVES: u32 = 4;
+/// Water fills every air cell below this world height. Low valleys become lakes/sea.
+pub const SEA_LEVEL: i32 = 43;
 
 // ---------------------------------------------------------------------------
 // Deterministic value noise
@@ -104,6 +108,7 @@ pub fn generate_chunk(chunk_pos: ChunkPos, seed: u64, registry: &BlockRegistry) 
     let dirt = pick("dirt", registry);
     let grass = pick("grass", registry);
     let bedrock = pick("bedrock", registry);
+    let water = pick("water", registry);
     let size = CHUNK_SIZE as i32;
 
     let mut chunk = Chunk::new();
@@ -119,6 +124,10 @@ pub fn generate_chunk(chunk_pos: ChunkPos, seed: u64, registry: &BlockRegistry) 
                 let block = column_block(world_y, height, stone, dirt, grass, bedrock);
                 if block != AIR {
                     chunk.set_block(lx, ly, lz, block);
+                } else if world_y < SEA_LEVEL {
+                    // Below sea level and above the terrain: source water (stable).
+                    chunk.set_block(lx, ly, lz, water);
+                    chunk.set_liquid(lx, ly, lz, LIQUID_SOURCE);
                 }
             }
         }
@@ -299,7 +308,8 @@ mod tests {
         let p = ChunkPos::new(2, 0, 3);
         let c = generate_chunk(p, 555, &r);
         let origin = p.origin_block();
-        // a column: solid below height, air above
+        let water = r.id_of("water").unwrap();
+        // a column: solid below height, then water up to sea level, then air
         let lx = 4;
         let lz = 9;
         let height = terrain_height(origin.x + lx as i32, origin.z + lz as i32, 555);
@@ -311,12 +321,68 @@ mod tests {
                     block, AIR,
                     "solid below height at y={world_y} height={height}"
                 );
+            } else if world_y < SEA_LEVEL {
+                assert_eq!(
+                    block, water,
+                    "water above terrain below sea level at y={world_y} height={height}"
+                );
+                assert_eq!(c.get_liquid(lx, ly, lz), LIQUID_SOURCE);
             } else {
                 assert_eq!(
                     block, AIR,
-                    "air above height at y={world_y} height={height}"
+                    "air above sea level at y={world_y} height={height}"
                 );
             }
         }
+    }
+
+    #[test]
+    fn valleys_below_sea_level_are_filled_with_source_water() {
+        let r = reg();
+        let water = r.id_of("water").unwrap();
+        let seed = 123;
+        // World y 32..47 straddles the sea; scan a few chunks to find a valley.
+        let mut found = None;
+        'search: for cz in 0..4 {
+            for cx in 0..4 {
+                let p = ChunkPos::new(cx, 2, cz);
+                let c = generate_chunk(p, seed, &r);
+                let origin = p.origin_block();
+                for lz in 0..CHUNK_SIZE {
+                    for lx in 0..CHUNK_SIZE {
+                        let height =
+                            terrain_height(origin.x + lx as i32, origin.z + lz as i32, seed);
+                        if height < SEA_LEVEL {
+                            found = Some((p, c));
+                            break 'search;
+                        }
+                    }
+                }
+            }
+        }
+        let (p, c) = found.expect("expected at least one low valley near the origin");
+        let origin = p.origin_block();
+
+        let mut saw_water = false;
+        for lz in 0..CHUNK_SIZE {
+            for lx in 0..CHUNK_SIZE {
+                let height = terrain_height(origin.x + lx as i32, origin.z + lz as i32, seed);
+                for ly in 0..CHUNK_SIZE {
+                    let world_y = origin.y + ly as i32;
+                    if world_y >= height && world_y < SEA_LEVEL {
+                        assert_eq!(c.get_block(lx, ly, lz), water);
+                        assert_eq!(
+                            c.get_liquid(lx, ly, lz),
+                            LIQUID_SOURCE,
+                            "generated water must be a stable source"
+                        );
+                        saw_water = true;
+                    } else if world_y >= SEA_LEVEL {
+                        assert_ne!(c.get_block(lx, ly, lz), water);
+                    }
+                }
+            }
+        }
+        assert!(saw_water, "low chunk should contain sea water");
     }
 }

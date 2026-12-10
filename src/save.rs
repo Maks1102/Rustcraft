@@ -9,11 +9,14 @@
 //!   per chunk:
 //!     cx i32, cy i32, cz i32
 //!     CHUNK_VOLUME * u16  (block ids, LocalPos::index order)
+//!     CHUNK_VOLUME * u8   (liquid levels, version >= 2)
 //! ```
 //!
-//! Block ids reference `BlockRegistry` order; construct the registry the same way
-//! (`BlockRegistry::with_defaults`) when loading. Unmodified chunks aren't saved —
-//! regenerate them from `seed` (see `worldgen`); `ChunkManager::save_modified` uses this.
+//! Version 1 saves (no liquid array) still load; liquid blocks get their levels normalized to
+//! sources by `ChunkManager::load_saved`. Block ids reference `BlockRegistry` order; construct
+//! the registry the same way (`BlockRegistry::with_defaults`) when loading. Unmodified chunks
+//! aren't saved — regenerate them from `seed` (see `worldgen`); `ChunkManager::save_modified`
+//! uses this.
 
 use std::fs;
 use std::io::{self, Read, Write};
@@ -22,7 +25,10 @@ use std::path::{Path, PathBuf};
 use crate::world::{CHUNK_VOLUME, Chunk, ChunkPos, World};
 
 pub const MAGIC: &[u8; 8] = b"RUSTCRFT";
-pub const SAVE_FORMAT_VERSION: u32 = 1;
+/// Current format. Version 2 added the per-cell liquid-level array.
+pub const SAVE_FORMAT_VERSION: u32 = 2;
+/// Oldest format we can still read (no liquid levels).
+pub const MIN_SAVE_FORMAT_VERSION: u32 = 1;
 
 /// A loaded save.
 #[derive(Clone, Debug)]
@@ -49,6 +55,7 @@ pub fn save_world(world: &World, seed: u64, path: impl AsRef<Path>) -> io::Resul
         for &b in chunk.blocks() {
             buf.extend_from_slice(&b.to_le_bytes());
         }
+        buf.extend_from_slice(chunk.liquids());
     }
 
     atomic_write(path, &buf)
@@ -69,9 +76,9 @@ fn parse(bytes: &[u8]) -> io::Result<LoadedWorld> {
         return Err(bad("not a Rustcraft save (bad magic)"));
     }
     let version = r.u32()?;
-    if version != SAVE_FORMAT_VERSION {
+    if !(MIN_SAVE_FORMAT_VERSION..=SAVE_FORMAT_VERSION).contains(&version) {
         return Err(bad(format!(
-            "unsupported save version {version} (expected {SAVE_FORMAT_VERSION})"
+            "unsupported save version {version} (supported {MIN_SAVE_FORMAT_VERSION}..={SAVE_FORMAT_VERSION})"
         )));
     }
     let seed = r.u64()?;
@@ -84,7 +91,13 @@ fn parse(bytes: &[u8]) -> io::Result<LoadedWorld> {
         for b in &mut blocks {
             *b = r.u16()?;
         }
-        world.insert_chunk(pos, Chunk::from_blocks(blocks));
+        let mut liquids = [0u8; CHUNK_VOLUME];
+        if version >= 2 {
+            for l in &mut liquids {
+                *l = r.u8()?;
+            }
+        }
+        world.insert_chunk(pos, Chunk::from_blocks_and_liquids(blocks, liquids));
     }
 
     Ok(LoadedWorld {
@@ -142,6 +155,9 @@ impl Reader<'_> {
         self.pos += n;
         Ok(s)
     }
+    fn u8(&mut self) -> io::Result<u8> {
+        Ok(self.take(1)?[0])
+    }
     fn u16(&mut self) -> io::Result<u16> {
         let b = self.take(2)?;
         Ok(u16::from_le_bytes([b[0], b[1]]))
@@ -178,6 +194,8 @@ mod tests {
         let mut c = Chunk::new();
         c.set_block(1, 2, 3, 9);
         c.set_block(15, 15, 15, 7);
+        c.set_liquid(1, 2, 3, 6);
+        c.set_liquid(15, 15, 15, 8);
         w.insert_chunk(ChunkPos::new(-1, 0, 2), c);
         (w, 0xDEADBEEF)
     }
@@ -204,6 +222,31 @@ mod tests {
         let c = loaded.world.chunk(ChunkPos::new(-1, 0, 2)).unwrap();
         assert_eq!(c.get_block(1, 2, 3), 9);
         assert_eq!(c.get_block(15, 15, 15), 7);
+        assert_eq!(c.get_liquid(1, 2, 3), 6);
+        assert_eq!(c.get_liquid(15, 15, 15), 8);
+    }
+
+    #[test]
+    fn version_1_saves_still_load_without_liquid_data() {
+        // Build a minimal v1 file by hand: magic, version, seed, one chunk.
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(MAGIC);
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(&77u64.to_le_bytes());
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(&0i32.to_le_bytes());
+        bytes.extend_from_slice(&0i32.to_le_bytes());
+        bytes.extend_from_slice(&0i32.to_le_bytes());
+        for i in 0..CHUNK_VOLUME {
+            let b: u16 = if i == 0 { 5 } else { 0 };
+            bytes.extend_from_slice(&b.to_le_bytes());
+        }
+        let loaded = parse(&bytes).unwrap();
+        assert_eq!(loaded.version, 1);
+        assert_eq!(loaded.seed, 77);
+        let c = loaded.world.chunk(ChunkPos::ZERO).unwrap();
+        assert_eq!(c.get_block(0, 0, 0), 5);
+        assert_eq!(c.get_liquid(0, 0, 0), 0);
     }
 
     #[test]

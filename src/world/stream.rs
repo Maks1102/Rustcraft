@@ -13,6 +13,8 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::JoinHandle;
 
 use crate::mesh::{ChunkSnapshot, Mesh, mesh_chunk_snapshot};
+use crate::world::fluid::Fluids;
+use crate::world::liquid::{LIQUID_SOURCE, NO_LIQUID};
 use crate::world::{BlockId, BlockPos, BlockRegistry, Chunk, ChunkPos};
 use crate::worldgen::generate_chunk;
 
@@ -55,6 +57,8 @@ pub struct ChunkManager {
     changed: HashSet<ChunkPos>,
     /// Set when `meshes` lost entries since last `drain_changed`.
     removed_any: bool,
+    /// Liquid flow state (queue + timer).
+    fluids: Fluids,
 }
 
 impl ChunkManager {
@@ -84,6 +88,7 @@ impl ChunkManager {
             last_viewer_chunk: None,
             changed: HashSet::new(),
             removed_any: false,
+            fluids: Fluids::new(),
         }
     }
 
@@ -243,22 +248,77 @@ impl ChunkManager {
     }
 
     /// Set a block in world space and remesh the affected chunk + neighbours.
+    ///
+    /// Placing a liquid creates a **source**; placing anything else clears the cell's liquid
+    /// level. Liquid neighbours are marked so water can flow into/out of the edited cell.
     pub fn set_block(&mut self, pos: BlockPos, block: BlockId) -> bool {
         if !self.world.set_block(pos, block) {
             return false;
         }
-        let cp = pos.chunk_pos();
-        self.modified.insert(cp);
-        self.schedule_mesh(cp);
-        for (dx, dy, dz) in NEIGHBOR_OFFSETS {
-            self.schedule_mesh(ChunkPos::new(cp.x + dx, cp.y + dy, cp.z + dz));
+        if self.registry.is_liquid(block) {
+            self.world.set_liquid(pos, LIQUID_SOURCE);
+        } else {
+            self.world.set_liquid(pos, NO_LIQUID);
         }
+        self.mark_dirty(pos);
+        self.fluids.wake(&self.world, &self.registry, pos);
         self.drain_results();
         true
     }
 
     pub fn get_block(&self, pos: BlockPos) -> BlockId {
         self.world.get_block(pos)
+    }
+
+    /// Liquid level at `pos` (`0` = none). See [`crate::world::liquid`].
+    pub fn get_liquid(&self, pos: BlockPos) -> u8 {
+        self.world.get_liquid(pos)
+    }
+
+    /// Run the liquid simulation for `dt` seconds. Changed cells schedule remeshes; call once
+    /// per frame after streaming and player edits.
+    pub fn update_fluids(&mut self, dt: f32) {
+        let changed = self.fluids.update(&mut self.world, &self.registry, dt);
+        if changed.is_empty() {
+            return;
+        }
+        for pos in changed {
+            self.mark_dirty(pos);
+        }
+        self.drain_results();
+    }
+
+    /// Run liquid flow to completion. **Test/helper only.**
+    pub fn settle_fluids(&mut self, max_passes: usize) {
+        let changed = self
+            .fluids
+            .settle(&mut self.world, &self.registry, max_passes);
+        for pos in changed {
+            self.mark_dirty(pos);
+        }
+        self.drain_results();
+    }
+
+    /// Mark chunks touched by a cell change as modified + dirty for remeshing.
+    fn mark_dirty(&mut self, pos: BlockPos) {
+        let cp = pos.chunk_pos();
+        self.modified.insert(cp);
+        self.schedule_mesh(cp);
+        // Only a border cell can affect a neighbouring chunk's face culling.
+        let l = pos.local_pos();
+        let border = [
+            (l.x == 0, (-1, 0, 0)),
+            (l.x as usize == crate::world::CHUNK_SIZE - 1, (1, 0, 0)),
+            (l.y == 0, (0, -1, 0)),
+            (l.y as usize == crate::world::CHUNK_SIZE - 1, (0, 1, 0)),
+            (l.z == 0, (0, 0, -1)),
+            (l.z as usize == crate::world::CHUNK_SIZE - 1, (0, 0, 1)),
+        ];
+        for (at_border, (dx, dy, dz)) in border {
+            if at_border {
+                self.schedule_mesh(ChunkPos::new(cp.x + dx, cp.y + dy, cp.z + dz));
+            }
+        }
     }
 
     /// Chunks edited since load.
@@ -292,7 +352,10 @@ impl ChunkManager {
         let loaded = crate::save::load_world(path)?;
         let mut mgr = Self::new(registry, loaded.seed, radius);
         for (pos, chunk) in loaded.world.loaded_chunks() {
-            mgr.world.insert_chunk(pos, chunk.clone());
+            let mut chunk = chunk.clone();
+            // Older saves (and any stale data) get liquid levels normalized to sources.
+            chunk.normalize_liquids(|id| mgr.registry.is_liquid(id));
+            mgr.world.insert_chunk(pos, chunk);
             mgr.loaded.insert(pos);
             mgr.modified.insert(pos); // remember to keep + re-save
         }
@@ -440,6 +503,50 @@ mod tests {
         m2.wait_for_meshes(Duration::from_secs(10));
         // saved edit survives; chunk not regenerated
         assert_eq!(m2.get_block(target), stone);
+    }
+
+    #[test]
+    fn placing_liquid_sets_a_source_and_marks_chunk_modified() {
+        let mut m = manager(0);
+        m.update(BlockPos::new(0, 0, 0));
+        let water = m.registry().id_of("water").unwrap();
+        let p = BlockPos::new(2, 2, 2);
+        assert!(m.set_block(p, water));
+        assert_eq!(m.get_liquid(p), LIQUID_SOURCE);
+        assert!(m.modified_chunks().contains(&ChunkPos::ZERO));
+        // The simulation is allowed to run without panicking; it may flow into neighbours.
+        m.settle_fluids(200);
+    }
+
+    #[test]
+    fn placing_non_liquid_clears_the_liquid_level() {
+        let mut m = manager(0);
+        m.update(BlockPos::new(0, 0, 0));
+        let water = m.registry().id_of("water").unwrap();
+        let stone = m.registry().id_of("stone").unwrap();
+        let p = BlockPos::new(2, 2, 2);
+        assert!(m.set_block(p, water));
+        assert_eq!(m.get_liquid(p), LIQUID_SOURCE);
+        assert!(m.set_block(p, stone));
+        assert_eq!(m.get_liquid(p), NO_LIQUID);
+    }
+
+    #[test]
+    fn save_load_preserves_liquid_levels() {
+        let mut m = manager(0);
+        m.update(BlockPos::new(0, 0, 0));
+        let water = m.registry().id_of("water").unwrap();
+        let p = BlockPos::new(3, 3, 3);
+        assert!(m.set_block(p, water));
+        assert_eq!(m.get_liquid(p), LIQUID_SOURCE);
+
+        let path =
+            std::env::temp_dir().join(format!("rustcraft_liquid_{}.dat", std::process::id()));
+        m.save_modified(&path).unwrap();
+        let mut m2 = ChunkManager::load_saved(&path, BlockRegistry::with_defaults(), 0).unwrap();
+        let _ = std::fs::remove_file(&path);
+        m2.update(p);
+        assert_eq!(m2.get_liquid(p), LIQUID_SOURCE, "source level must survive");
     }
 
     #[test]

@@ -37,6 +37,7 @@ impl BlockRegistry {
             solid,
             opaque,
             replaceable,
+            liquid: false,
             color,
             tiles,
             drop: None,
@@ -119,14 +120,16 @@ impl BlockRegistry {
             [0.8, 0.9, 0.95],
             FT::all(tile::GLASS),
         ));
-        r.register(mk(
-            "water",
-            false,
-            false,
-            true,
-            [0.2, 0.4, 0.8],
-            FT::all(tile::WATER),
-        ));
+        r.register(Block {
+            name: "water".to_string(),
+            solid: false,
+            opaque: false,
+            replaceable: true,
+            liquid: true,
+            color: [0.2, 0.4, 0.8],
+            tiles: FT::all(tile::WATER),
+            drop: None,
+        });
         r
     }
 
@@ -177,6 +180,11 @@ impl BlockRegistry {
     /// Does this block fully hide neighbours? Unknown ids are treated as non-opaque.
     pub fn is_opaque(&self, id: BlockId) -> bool {
         self.get(id).is_some_and(|b| b.opaque)
+    }
+
+    /// Is this block a flowing fluid (water/lava)? Unknown ids are not liquids.
+    pub fn is_liquid(&self, id: BlockId) -> bool {
+        self.get(id).is_some_and(|b| b.liquid)
     }
 
     /// Number of registered blocks (including air).
@@ -253,6 +261,10 @@ mod tests {
         assert!(r.is_solid(glass) && !r.is_opaque(glass));
         assert!(r.is_solid(leaves) && !r.is_opaque(leaves));
         assert!(!r.is_solid(AIR) && !r.is_opaque(AIR));
+        // Only the fluid block is a liquid.
+        assert!(r.is_liquid(water));
+        assert!(!r.is_liquid(stone) && !r.is_liquid(AIR) && !r.is_liquid(glass));
+        assert!(!r.is_liquid(999));
     }
 
     #[test]
